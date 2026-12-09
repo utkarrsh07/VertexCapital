@@ -567,6 +567,7 @@ def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, 
     rb_rows["p_ens"] = sum(rb_rows[f"p_{k}"].rank(pct=True) for k in mdls) / len(mdls)
     test["ml_pct"] = (test["p_ridge"].rank(pct=True) + test["p_gbm"].rank(pct=True)) / 2
     test["ml_pct"] = test["ml_pct"].rank(pct=True)
+    test["p_ens"] = test["ml_pct"]          # same ordering as the month-end scores; the strategy versions rank on it
     q = np.clip(np.ceil(test["ml_pct"] * 5), 1, 5).astype(int)
     cal = {c["quintile"]: c for c in ev["calibration"]}
     test["exp_excess"] = q.map(lambda k: cal[k]["mean_excess"])
