@@ -492,7 +492,8 @@ def live_record(root: Path, strategy: dict | None, prices: dict[str, pd.DataFram
     rb = strategy["last_rebalance"]
     if rb not in have and (not rec["entries"] or rb > rec["entries"][-1]["rebalance"]):
         rec["entries"].append({"rebalance": rb, "recorded": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                               **{k: [h["symbol"] for h in m["holdings"]] for k, m in strategy["modes"].items()}})
+                               **{k: {h["symbol"]: round(h.get("weight") or 1 / max(len(m["holdings"]), 1), 6) for h in m["holdings"]}
+                                  for k, m in strategy["modes"].items()}})
         path.write_text(json.dumps(rec, indent=1))
 
     def close_on(sym, d):
@@ -511,17 +512,22 @@ def live_record(root: Path, strategy: dict | None, prices: dict[str, pd.DataFram
         row = {"from": e["rebalance"], "to": to, "complete": end is not None}
 
         def basket(syms):
-            r = [(b / a - 1) for a, b in ((close_on(x, e["rebalance"]), close_on(x, to)) for x in syms) if a and b]
-            return float(np.mean(r)) if r else None
-        for k in ("full", "focused"):
-            row[k] = basket(e.get(k, []))
+            w = syms if isinstance(syms, dict) else {x: 1.0 for x in syms}      # older entries were plain lists
+            num = den = 0.0
+            for x, wt in w.items():
+                a, b = close_on(x, e["rebalance"]), close_on(x, to)
+                if a and b:
+                    num += wt * (b / a - 1); den += wt
+            return float(num / den) if den else None
+        for k in [k for k in e if k not in ("rebalance", "recorded")]:
+            row[k] = basket(e[k])
         row["spy"] = basket([BENCHMARK])
         row["universe"] = basket(universe)
         months.append(row)
     done = [m for m in months if m["complete"]]
-    comp = lambda k: float(np.prod([1 + (m[k] or 0) for m in done]) - 1) if done else None
-    return {"started": rec["started"], "months": months,
-            "total": {k: comp(k) for k in ("full", "focused", "spy", "universe")}, "completed": len(done)}
+    comp = lambda k: float(np.prod([1 + (m.get(k) or 0) for m in done]) - 1) if done else None
+    keys = sorted({k for m in months for k in m if k not in ("from", "to", "complete")})
+    return {"started": rec["started"], "months": months, "total": {k: comp(k) for k in keys}, "completed": len(done)}
 
 
 def _json_safe(o):
