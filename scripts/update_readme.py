@@ -94,7 +94,7 @@ def build(repo: str | None) -> str:
 
 {badge}![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![Next.js](https://img.shields.io/badge/Next.js-15-black) ![scikit-learn](https://img.shields.io/badge/scikit--learn-ML-orange)
 
-A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 and TSX 60 stocks every day by combining a machine-learning model of price and volume behaviour with sector-relative fundamentals, tests the model walk-forward over roughly ten years of data it never trained on, and presents the results in a live web terminal with trade levels, a market heatmap, news, and defined-risk option ideas.
+A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 and TSX 60 stocks every day by combining a machine-learning model of price and volume behaviour with sector-relative fundamentals, tests the model walk-forward over two decades of data it never trained on, and presents the results in a live web terminal with trade plans, a market heatmap and news.
 
 > Research and education project. Not investment advice; no orders are ever placed.
 {shot_md}
@@ -108,7 +108,7 @@ A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 
 - **Crash awareness**: momentum-crowding and market-stress features inside the model, plus risk rules that group stocks into themes by how they move together (catching bets that cross sectors, like chips, data-centre builders and utilities trading as one AI trade) and skip crowded themes and stretched stocks.
 - **Trade plans ("Buy Today")**: five ideas with a buy zone, stop, two targets, a 30-day hold and the historical probability of reaching each target before the stop, estimated from out-of-sample setups and checked on years the tables never saw.
 - **Portfolio construction**: top-ranked names sized by score, volatility and company size, sector and theme caps, Ledoit-Wolf covariance, a volatility target and a market-regime filter.
-- **Web terminal** (Next.js): Top Picks with plain-language reasons and live news, a sector heatmap with market breadth, a strategy terminal, an Options Lab, and a Model page that compares the strategy with the S&P 500, Nasdaq, Dow, Russell 2000, TSX and MSCI World.
+- **Web terminal** (Next.js): Top Picks with plain-language reasons and live news, Buy Today trade plans, a sector heatmap with market breadth, a strategy terminal, and a Model page that compares the strategy with the S&P 500, Nasdaq, Dow, Russell 2000, TSX and MSCI World.
 
 ## Architecture
 
@@ -121,9 +121,8 @@ flowchart LR
   C --> P[Signals and portfolio<br/>Ledoit-Wolf, vol target]
   P --> J[(data/vertex/screener.json)]
   J --> A[Next.js API routes]
-  Y -. live quotes, news, option chains .-> A
-  O[vertex_options.py] --> A
-  A --> U[Terminal UI<br/>Top Picks, Market, Strategy Terminal,<br/>Options Lab, Model]
+  Y -. live quotes, news .-> A
+  A --> U[Terminal UI<br/>Top Picks, Buy Today, Market,<br/>Strategy Terminal, Model]
 ```
 
 ## How the model works
@@ -155,7 +154,6 @@ flowchart LR
 - **Survivorship bias.** The universe is today's index members, so companies that were removed or went bankrupt are missing. This flatters every backtest on this page, often by 1-3% a year over a decade.
 - **Not point-in-time data.** Yahoo adjusted prices can be revised; a professional system would use a point-in-time database.
 - **Fundamentals are not backtested.** Free data only provides current values, so the nine fundamental factors cannot be validated historically.
-- **Options ideas are not backtested.** Free data has no option price history.
 - Past out-of-sample performance does not guarantee future results.
 
 ## Tech stack
@@ -172,7 +170,7 @@ python -u backend/vertex_screener.py --root .     # full scan: ~30-40 minutes, 2
 cd terminal; npm install; npm run dev              # open http://localhost:3000/vertex
 ```
 
-Tests: `python -m pytest tests/test_vertex_screener.py tests/test_vertex_options.py` (offline, synthetic data, including a check that the walk-forward model finds a planted signal and finds nothing in pure noise).
+Tests: `python -m pytest tests/test_vertex_screener.py` (offline, synthetic data, including a check that the walk-forward model finds a planted signal and finds nothing in pure noise).
 
 ## Key files
 
@@ -180,10 +178,9 @@ Tests: `python -m pytest tests/test_vertex_screener.py tests/test_vertex_options
 |---|---|
 | `backend/vertex_screener.py` | Scan pipeline: data, fundamentals, trade levels, scoring, signals, portfolio, report |
 | `backend/vertex_ml.py` | Features, walk-forward training, evaluation, calibration, regime, benchmarks |
-| `backend/vertex_options.py` | Option chains and Black-Scholes helpers for the Options Lab |
 | `terminal/app/vertex/page.tsx` | Terminal UI |
-| `terminal/app/api/vertex/` | API routes: report, candles, live quotes, market snapshot, news, options, scan |
-| `tests/` | Offline tests for the pipeline, the model and the options code |
+| `terminal/app/api/vertex/` | API routes: report, candles, live quotes, market snapshot, news, scan |
+| `tests/` | Offline tests for the pipeline, the model, themes and trade plans |
 
 ## References
 
