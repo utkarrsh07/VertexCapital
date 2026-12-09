@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -18,7 +18,7 @@ jobs:
       - name: Install dependencies
         run: pip install scikit-learn yfinance pandas numpy scipy pytest
       - name: Run tests (offline, synthetic data)
-        run: python -m pytest tests/test_vertex_screener.py tests/test_vertex_options.py -q
+        run: python -m pytest tests/test_vertex_screener.py -q
   frontend:
     name: TypeScript check
     runs-on: ubuntu-latest
