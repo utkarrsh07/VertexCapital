@@ -322,6 +322,7 @@ SECTOR_SHORT = {"Information Technology": "Tech", "Communication Services": "Com
                 "Consumer Discretionary": "Cons. Discretionary", "Consumer Staples": "Cons. Staples", "Health Care": "Health Care",
                 "Financials": "Financials", "Industrials": "Industrials", "Energy": "Energy", "Utilities": "Utilities",
                 "Real Estate": "Real Estate", "Materials": "Materials"}
+USE_SEC = True
 CAD_USD = 0.72          # approximate, only used to put TSX market caps on the same scale
 SIZE_REF = 20e9
 
@@ -600,13 +601,33 @@ def run(root: Path, limit: int | None, workers: int) -> int:
     if len(scored) < 0.5 * len(df):
         log("WARN", "low fundamentals coverage (Yahoo rate limit?) - run the scan again; successful lookups are cached 24h")
 
+    # ---------- SEC point-in-time fundamentals (for the Buffett-style version)
+    sec_tables = None
+    if USE_SEC:
+        try:
+            import vertex_sec
+            sec_tables = vertex_sec.build_tables(vertex_sec.download(root, log=lambda m: log("SEC", m)))
+            if sec_tables:
+                ciks = {sec_tables["ticker_cik"].get(x.upper().replace(".", "-")) for x in usable}
+                ciks.discard(None)
+                sec_tables["annual"] = sec_tables["annual"][sec_tables["annual"]["cik"].isin(ciks)]
+                sec_tables["instant"] = sec_tables["instant"][sec_tables["instant"]["cik"].isin(ciks)]
+                log("SEC", f"point-in-time fundamentals for {len(ciks)} US companies")
+        except Exception as exc:
+            log("SEC", f"skipped: {type(exc).__name__}: {exc}")
+            sec_tables = None
+    cap = pd.to_numeric(df.set_index("symbol")["market_cap"], errors="coerce")
+    cur = df.set_index("symbol")["currency"]
+    mcaps = (cap * np.where(cur == "CAD", CAD_USD, 1.0)).dropna().to_dict()
+
     # ---------- machine-learning layer (walk-forward validated)
     ml_report, reg, ml_res = None, None, None
     try:
         import vertex_ml
         res = vertex_ml.run_ml({s_: prices[s_] for s_ in usable + [BENCHMARK]},
                                dict(zip(df["symbol"], df["sector"])), log=lambda m: log("ML", m),
-                               bench_closes={name: prices[sym]["Close"] for sym, name in BENCH_ETFS.items() if sym in prices})
+                               bench_closes={name: prices[sym]["Close"] for sym, name in BENCH_ETFS.items() if sym in prices},
+                               mcaps=mcaps, sec_tables=sec_tables)
         if res:
             ml_res = res
             sc = res["scores"]
@@ -789,7 +810,9 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=None, help="scan a subset for a quick demo")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--years", type=int, default=PRICE_YEARS, help="years of price history (13 = faster, 27 = includes 2000-2002 and 2008)")
+    ap.add_argument("--no-sec", action="store_true", help="skip SEC fundamentals (no Buffett-style version)")
     a = ap.parse_args()
+    globals()["USE_SEC"] = not a.no_sec
     globals()["PRICE_YEARS"] = max(6, a.years)
     try:
         return run(Path(a.root).resolve(), a.limit, a.workers)
