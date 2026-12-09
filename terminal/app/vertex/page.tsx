@@ -19,16 +19,24 @@ type Stock = {
   theme?: string | null; theme_crowded?: boolean; theme_stressed?: boolean; stretched?: boolean; stretch_why?: string | null;
 };
 type Theme = { id: number; label: string; size: number; sectors: number; crowded: boolean; stressed: boolean; ret_1m: number | null; members: string[] };
-type StratHolding = { symbol: string; rank: number; since: string; entry_price: number | null; rebalance_price: number | null; months: number; weight: number };
+type StratHolding = { symbol: string; rank: number | null; rank_today?: number | null; part?: "core" | null; since: string;
+  entry_price: number | null; rebalance_price: number | null; months: number; weight: number };
 type StratMode = {
-  names: number; universe: number; enter_top: number; keep_top: number; holdings: StratHolding[]; first_month: boolean; turnover: number | null;
+  names: number; universe: number; enter_top: number | null; keep_top: number | null; holdings: StratHolding[]; first_month: boolean;
+  turnover?: number | null; weighted?: boolean;
   buys: { symbol: string; rank: number; reason: string }[];
   sells: { symbol: string; rank: number | null; since: string | null; return: number | null; reason: string }[];
 };
-type LiveMonth = { from: string; to: string; complete: boolean; full: number | null; focused: number | null; spy: number | null; universe: number | null };
+type LiveMonth = { from: string; to: string; complete: boolean; spy: number | null; universe: number | null; [k: string]: string | boolean | number | null };
+type VersionStats = { cagr: number; vol: number; sharpe: number; max_dd: number; hit: number; months: number };
+type Version = {
+  key: string; name: string; short: string; desc: string; first: string; last: string; stats: VersionStats; universe: VersionStats; spy: VersionStats;
+  recent: Record<string, number>; recent_spy: Record<string, number>; recent_universe: Record<string, number>; avg_turnover: number | null;
+  curve: [string, number, number, number][]; common?: { first: string; last: string; stats: VersionStats; spy: VersionStats; universe: VersionStats };
+};
 type Strategy = {
   last_rebalance: string; next_rebalance: string; as_of: string; spy_rebalance_price: number | null; spy_as_of_price: number | null;
-  modes: { full: StratMode; focused: StratMode };
+  modes: Record<string, StratMode>; versions?: Record<string, Version>; common?: { first: string; last: string } | null;
   live?: { started: string; months: LiveMonth[]; completed: number; total: Record<string, number | null> } | null;
 };
 type Holding = { symbol: string; name: string; sector: string; weight: number; value: number; shares: number; price: number; score: number };
@@ -884,6 +892,62 @@ const EVIDENCE_TEXT: Record<string, string> = {
   none: "No reliable out-of-sample edge. Rankings fall back mainly to fundamentals; do not rely on the model.",
 };
 
+
+/** Every strategy version over the same years, so they compare fairly. */
+function VersionCompare({ st }: { st: Strategy }) {
+  const vs = st.versions;
+  if (!vs || !Object.keys(vs).length) return null;
+  const order = ["focused", "full", "size", "core", "nocrowd", "buffett"].filter((k) => vs[k]);
+  const common = st.common;
+  const pick = (v: Version) => (common && v.common ? v.common : { stats: v.stats, spy: v.spy, universe: v.universe, first: v.first, last: v.last });
+  const spy = order.map((k) => pick(vs[k]).spy).find(Boolean);
+  const series = order.map((k, i) => {
+    const v = vs[k];
+    const from = common && v.common ? v.curve.findIndex((c) => c[0] >= common.first) : 0;
+    const pts = v.curve.slice(Math.max(0, from));
+    const base = pts[0]?.[1] || 1;
+    return { name: v.name, color: ["#5ad1c6", "#f5b54a", "#8ea4ff", "#c28cf2", "#7fd08a", "#ff8c6b"][i % 6],
+             pts: pts.map((c) => [c[0], c[1] / base] as [string, number]) };
+  });
+  const sv = vs[order[0]];
+  const spyPts = (() => {
+    const from = common && sv.common ? sv.curve.findIndex((c) => c[0] >= common.first) : 0;
+    const pts = sv.curve.slice(Math.max(0, from)); const base = pts[0]?.[3] || 1;
+    return pts.map((c) => [c[0], c[3] / base] as [string, number]);
+  })();
+  const best = (f: (x: VersionStats) => number) => order.reduce((a, k) => (f(pick(vs[k]).stats) > f(pick(vs[a]).stats) ? k : a), order[0]);
+  const bestRet = best((x) => x.cagr), bestDd = best((x) => x.max_dd), bestSh = best((x) => x.sharpe);
+  return (
+    <section className="vx-card vx-pad vx-vc">
+      <div className="vx-chead">
+        <h3>Strategy versions, side by side <span className="vx-muted sm">{common ? `${common.first.slice(0, 7)} to ${common.last.slice(0, 7)}, the years every version can be tested` : "each over its full test"} · after costs · rules fixed before testing</span></h3>
+      </div>
+      <LineChart series={[...series, { name: "S&P 500 (SPY)", color: "var(--mut)", dash: true, dim: true, pts: spyPts }]} height={260} log fmt={(x) => `$${x >= 10 ? x.toFixed(0) : x.toFixed(2)}`} />
+      <table className="vx-mtab vx-vc-tab">
+        <thead><tr><th>Version</th><th className="r">Return a year</th><th className="r">Sharpe</th><th className="r">Worst drop</th><th className="r">Last 12 months</th><th className="r">Beat S&amp;P by</th><th>What it does</th></tr></thead>
+        <tbody>
+          {order.map((k) => {
+            const v = vs[k], p = pick(v), x = p.stats;
+            return (
+              <tr key={k}>
+                <td><b>{v.name}</b></td>
+                <td className={cls("r", k === bestRet && "best")}>{pct(x.cagr, 1)}</td>
+                <td className={cls("r", k === bestSh && "best")}>{fx(x.sharpe, 2)}</td>
+                <td className={cls("r", "dn", k === bestDd && "best")}>{pct(x.max_dd, 1)}</td>
+                <td className={cls("r", (v.recent["12"] ?? 0) >= 0 ? "up" : "dn")}>{pct(v.recent["12"], 1)}</td>
+                <td className={cls("r", x.cagr - (p.spy?.cagr ?? 0) >= 0 ? "up" : "dn")}>{p.spy ? `${x.cagr - p.spy.cagr >= 0 ? "+" : ""}${((x.cagr - p.spy.cagr) * 100).toFixed(1)} pts` : "—"}</td>
+                <td className="vx-muted">{v.desc}</td>
+              </tr>
+            );
+          })}
+          {spy && <tr className="vx-vc-ref"><td>S&amp;P 500</td><td className="r">{pct(spy.cagr, 1)}</td><td className="r">{fx(spy.sharpe, 2)}</td><td className="r dn">{pct(spy.max_dd, 1)}</td><td className="r">{pct(vs[order[0]].recent_spy["12"], 1)}</td><td /><td className="vx-muted">For reference</td></tr>}
+        </tbody>
+      </table>
+      <p className="vx-muted sm">Highlighted: best in each column. All versions use the same monthly model predictions, the same 10 bps cost per dollar traded and today&apos;s index members, so survivorship bias flatters them all equally. Pick the trade-off you can live with: a higher return usually comes with deeper drops.</p>
+    </section>
+  );
+}
+
 function ModelView({ report }: { report: Report | null }) {
   const ml = report?.ml;
   if (!ml) {
@@ -918,6 +982,7 @@ function ModelView({ report }: { report: Report | null }) {
         {kpis.map(([k, val, c, sub]) => <section key={k} className={cls("vx-card vx-kpi", c)}><span>{k}</span><b className={c}>{val}</b>{sub && <small>{sub}</small>}</section>)}
       </div>
       <BenchmarkChart ml={ml} />
+      {report?.strategy && <VersionCompare st={report.strategy} />}
       <AnnualReturns ml={ml} />
       <div className="vx-mgrid2">
 
