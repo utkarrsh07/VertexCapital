@@ -476,7 +476,7 @@ function IndexCard({ name, d }: { name: string; d?: IndexData }) {
         <b>{name}</b>
         <span className={up ? "up" : "dn"}>{d?.change != null && d.prevClose != null ? `${up ? "+" : ""}${fx(d.price - d.prevClose)} (${pct(d.change)})` : "—"}</span>
       </div>
-      <div className="vx-ixp"><Tween v={d?.price} fmt={(x) => fx(x)} /></div>
+      <div className="vx-ixp"><Odo v={d?.price} fmt={(x) => fx(x)} /></div>
       <div className="vx-ixch" ref={ref}>
         {pts.length > 1 ? (
           <svg width={w} height={h}>
@@ -1036,6 +1036,43 @@ function PickChart({ symbol, s, live }: { symbol: string; s: Stock; live: number
   );
 }
 
+
+const reducedMotion = () => typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+/** Odometer: each digit rolls to its new value; rolls up from zero on first appearance. */
+function Odo({ v, fmt, className }: { v: number | null | undefined; fmt: (x: number) => string; className?: string }) {
+  const [ready, setReady] = useState(false);
+  const [dir, setDir] = useState<"" | "fu" | "fd">("");
+  const prev = useRef(v ?? null);
+  useEffect(() => { const id = requestAnimationFrame(() => setReady(true)); return () => cancelAnimationFrame(id); }, []);
+  useEffect(() => {
+    const from = prev.current; prev.current = v ?? null;
+    if (from == null || v == null || from === v) return;
+    setDir(v > from ? "fu" : "fd");
+    const t = setTimeout(() => setDir(""), 1200);
+    return () => clearTimeout(t);
+  }, [v]);
+  if (v == null || !isFinite(v)) return <span className={className}>—</span>;
+  const str = fmt(v), chars = [...str];
+  return (
+    <span className={cls("vx-odo", dir, className)} aria-label={str}>
+      {chars.map((ch, i) => {
+        const k = chars.length - i;                       // keyed from the right so digits keep their place
+        if (!/\d/.test(ch)) return <span key={`c${k}`} className="vx-odo-c" aria-hidden>{ch}</span>;
+        const d = ready || reducedMotion() ? +ch : 0;
+        return (
+          <span key={`d${k}`} className="vx-odo-d" aria-hidden>
+            <span style={{ transform: `translateY(${-d * 10}%)`, transitionDelay: `${(chars.length - i) * 35}ms` }}>
+              {"0123456789".split("").map((n) => <i key={n}>{n}</i>)}
+            </span>
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+/* ============================================================ 3D market map */
 /* ============================================================ buy today (trade plans) */
 const capFmt = (v?: number | null) => v == null ? "—" : v >= 1e12 ? `$${(v / 1e12).toFixed(2)}T` : `$${(v / 1e9).toFixed(v >= 1e11 ? 0 : 1)}B`;
 const dayFmt = (d?: string | null) => d ? new Date(d + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "—";
@@ -1130,12 +1167,12 @@ function BuyToday({ report, px, onOpen }: { report: Report | null; px: (s: Stock
                   <div className="vx-muted sm">{short(p.sector)} · {capFmt(p.market_cap_usd)}{p.index === "TSX 60" ? " · TSX" : ""}</div>
                   <div className="vx-bt-sc">
                     <span className={cls("vx-sig", sigCls(p.signal))}>{SIG_SHORT[p.signal]}</span>
-                    <span>Score <b>{fx(p.score, 1)}</b>{Math.abs(p.adj_score - p.score) >= 0.5 && <small> · size-adjusted {fx(p.adj_score, 1)}</small>}</span>
+                    <span>Score <b><Odo v={p.score} fmt={(x) => fx(x, 1)} /></b>{Math.abs(p.adj_score - p.score) >= 0.5 && <small> · size-adjusted {fx(p.adj_score, 1)}</small>}</span>
                   </div>
                 </div>
               </div>
               <div className="vx-bt-mid">
-                <div className="vx-bt-now"><span>Now <b><Tween v={now} fmt={(x) => fx(x)} /></b> {p.currency}</span><span className={cls("vx-muted", now >= p.buy_lo && now <= p.buy_hi * 1.01 && "vx-acc")}>{st}</span></div>
+                <div className="vx-bt-now"><span>Now <b><Odo v={now} fmt={(x) => fx(x)} /></b> {p.currency}</span><span className={cls("vx-muted", now >= p.buy_lo && now <= p.buy_hi * 1.01 && "vx-acc")}>{st}</span></div>
                 <Ladder p={p} live={now} />
                 <div className="vx-bt-meta">
                   <span>Position <b>{p.position_pct == null ? "—" : `${Math.round(p.position_pct * 100)}%`}</b> of the portfolio{p.position_pct != null && <> (a stop-out costs about {pct(p.position_pct * Math.abs(p.loss_stop), 1, false)})</>}</span>
@@ -1281,7 +1318,7 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
                 <span className="vx-pk-id"><b>{tick(p.symbol)}</b><small>{p.name}</small><em>{short(p.sector)} · <span className={cls("vx-sig", sigCls(p.signal))}>{SIG_SHORT[p.signal]}</span></em></span>
                 <span className="vx-pk-px"><Tween v={price} fmt={(x) => fx(x)} /><small className={(c ?? 0) >= 0 ? "up" : "dn"}>{pct(c)}</small></span>
                 <span className="vx-pk-sp"><Spark data={sp} w={96} h={30} fill={false} color={price >= (sp[0] ?? 0) ? "#45c08a" : "#e5534b"} /></span>
-                <span className="vx-pk-sc"><b>{fx(p.score, 1)}</b><i style={{ width: `${p.score ?? 0}%` }} /></span>
+                <span className="vx-pk-sc"><b><Odo v={p.score} fmt={(x) => fx(x, 1)} /></b><i style={{ width: `${p.score ?? 0}%` }} /></span>
               </button>
             );
           })}
@@ -1296,7 +1333,7 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
                 <div className="vx-muted">{s.name} · {s.sector} · {s.index}</div>
               </div>
               <div className="vx-pd-px">
-                <b><Tween v={px(s)} fmt={(x) => fx(x)} /></b><span className="vx-muted"> {s.currency}</span>
+                <b><Odo v={px(s)} fmt={(x) => fx(x)} /></b><span className="vx-muted"> {s.currency}</span>
                 <div className={(chg(s) ?? 0) >= 0 ? "up" : "dn"}>{pct(chg(s))} today</div>
               </div>
             </div>
@@ -1965,7 +2002,7 @@ export default function VertexPage() {
                   <span className="vx-sym">
                     <Badge s={stock} size={18} /> <b>{tick(stock.symbol)}</b> <span className="vx-muted">{stock.name}</span>
                     <span className="vx-muted">· {stock.index} · {stock.currency}</span>
-                    <span className={cls("vx-chg", (chg(stock) || 0) >= 0 ? "up" : "dn")}><Tween v={px(stock)} fmt={(x) => fx(x)} /> {pct(chg(stock))}</span>
+                    <span className={cls("vx-chg", (chg(stock) || 0) >= 0 ? "up" : "dn")}><Odo v={px(stock)} fmt={(x) => fx(x)} /> {pct(chg(stock))}</span>
                   </span>
                 )}
               </div>
