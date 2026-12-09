@@ -73,3 +73,4 @@ backend/vertex_scanner_v17.py
 tests/test_quant_research_v15.py
 tests/test_research_validation_v16.py
 tests/test_upgrade14_engine.py
+config/sec_contact.txt
