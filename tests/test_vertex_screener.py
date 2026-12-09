@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vertex_screener as vs  # noqa: E402
 
 
@@ -221,3 +222,83 @@ def test_strategy_snapshot_and_live_record(tmp_path, monkeypatch):
     assert len(live["entries"]) == 1
     curve = rep["ml"]["validation"]["curve"]
     assert len(curve[0]) == 5 and rep["ml"]["validation"]["focused"]["months"] > 10
+
+
+# ---------------------------------------------------------------- V24: SEC fundamentals and strategy versions
+def test_sec_values_are_used_only_after_they_were_public(tmp_path):
+    import vertex_sec as sec
+    from sec_fake import make_fetch
+    raw = sec.download(tmp_path, log=lambda m: None, today=pd.Timestamp("2021-06-30"), fetch=make_fetch(["AAA", "BBB", "CCC"]))
+    t = sec.build_tables(raw)
+    before = sec.snapshot(t, ["AAA"], pd.Timestamp("2020-03-31"))      # FY2019 10-K not public yet (end + 120 days)
+    after = sec.snapshot(t, ["AAA"], pd.Timestamp("2020-05-31"))
+    a = t["annual"]
+    ni19 = a[(a["field"] == "net_income") & (a["end"] == pd.Timestamp("2019-12-31")) & (a["cik"] == t["ticker_cik"]["AAA"])]["val"].iloc[0]
+    assert before.loc["AAA", "net_income"] != ni19 and after.loc["AAA", "net_income"] == ni19
+    assert sec.snapshot(t, ["XYZ.TO"], pd.Timestamp("2020-05-31")).empty   # Canadian listings are not in the SEC data
+
+
+def test_buffett_score_prefers_profitable_cheap_steady_companies():
+    import vertex_sec as sec
+    snap = pd.DataFrame({
+        "net_income": [10.0, 10.0, -5.0], "gross_profit": [40.0, 15.0, 10.0], "assets": [100.0, 100.0, 100.0],
+        "equity": [70.0, 30.0, 20.0], "liabilities": [30.0, 70.0, 80.0], "cfo": [14.0, 6.0, 1.0], "roa_vol": [0.01, 0.05, 0.2],
+    }, index=["GOOD", "MEH", "BAD"])
+    sc = sec.buffett_scores(snap, pd.Series({"GOOD": 100.0, "MEH": 200.0, "BAD": 150.0}), pd.Series({"GOOD": 0.8, "MEH": 1.1, "BAD": 1.6}))
+    assert sc.loc["GOOD", "buffett"] > sc.loc["MEH", "buffett"] > sc.loc["BAD", "buffett"]
+    assert not sc.loc["BAD", "profitable"]
+
+
+def test_version_weights_add_up_and_respect_caps():
+    import vertex_variants as vv
+    rng = np.random.default_rng(2)
+    syms = [f"S{i}" for i in range(120)]
+    mcap = pd.Series(np.exp(rng.uniform(np.log(5e9), np.log(3e12), 120)), index=syms)
+    w = vv.sqrt_cap_weights(syms[:30], mcap, 0.04)
+    assert abs(w.sum() - 1) < 1e-9 and w.max() <= 0.04 + 1e-9
+    frames = []
+    for m in range(14):
+        g = pd.DataFrame({"symbol": syms, "p_ens": rng.normal(size=120), "fwd": rng.normal(0.01, 0.05, 120),
+                          "mcap": mcap.values, "not_crowded": rng.random(120) > 0.2, "buffett_ok": False, "buffett_combo": np.nan})
+        frames.append((pd.Timestamp("2024-01-31") + pd.offsets.BMonthEnd(m), g))
+    for key in ("full", "focused", "size", "core", "nocrowd"):
+        path = vv.build_variant(key, frames)
+        for rec in path:
+            assert abs(rec["weights"].sum() - 1) < 1e-9
+        if key == "core":
+            big = set(mcap.nlargest(25).index)
+            assert big <= path[-1]["members"]
+            assert abs(path[-1]["weights"][list(big)].sum() - 0.5) < 0.5 * 0.2 + 1e-9 or path[-1]["weights"][list(big)].sum() >= 0.5
+        if key == "nocrowd":
+            for rec, (d, g) in zip(path[1:], frames[1:]):
+                bad = set(g.loc[~g["not_crowded"], "symbol"])
+                assert not (set(rec["buys"]) & bad)
+    assert vv.build_variant("buffett", frames) is None              # no SEC data -> version skipped, nothing breaks
+
+
+def test_scan_with_sec_data_builds_every_version(tmp_path, monkeypatch):
+    import vertex_sec as sec
+    from sec_fake import make_fetch
+    uni = vs.load_universe(tmp_path).head(100)
+    monkeypatch.setattr(vs, "load_universe", lambda root, limit=None: uni)
+    syms = uni["symbol"].tolist() + ["SPY"]
+    monkeypatch.setattr(vs, "download_prices",
+                        lambda s: {x: fake_prices(i, n=4000, drift=0.0002 + 0.00002 * (i % 20)) for i, x in enumerate(syms)})
+    rng = np.random.default_rng(7)
+    monkeypatch.setattr(vs, "fetch_fundamentals", lambda s, p, w: {x: {
+        "trailing_pe": rng.uniform(8, 40), "forward_pe": rng.uniform(8, 30), "peg": rng.uniform(0.6, 3),
+        "revenue_growth": rng.normal(0.07, 0.08), "profit_margin": rng.uniform(0.03, 0.35),
+        "roe": rng.uniform(0.03, 0.35), "debt_to_equity": rng.uniform(0, 2.5), "beta": rng.uniform(0.6, 1.6),
+        "market_cap": float(rng.uniform(5e9, 2e12)), "currency": "CAD" if x.endswith(".TO") else "USD"} for x in s})
+    real_download = sec.download
+    monkeypatch.setattr(sec, "download", lambda root, log=print, today=None, fetch=None: real_download(root, log, today, make_fetch(syms)))
+    assert vs.run(tmp_path, None, 2) == 0
+    rep = json.loads((tmp_path / "data" / "vertex" / "screener.json").read_text())
+    st = rep["strategy"]
+    assert set(st["versions"]) == {"full", "focused", "size", "core", "nocrowd", "buffett"}
+    b = st["modes"]["buffett"]
+    assert 0 < b["names"] <= 30 and abs(sum(h["weight"] for h in b["holdings"]) - 1) < 1e-6
+    assert all(not h["symbol"].endswith(".TO") for h in b["holdings"])
+    assert st["common"]["first"] >= "2009-01-01"
+    live = json.loads((tmp_path / "track_record" / "strategy_live.json").read_text())
+    assert isinstance(live["entries"][0]["buffett"], dict)
