@@ -125,3 +125,90 @@ def test_full_pipeline_offline(tmp_path, monkeypatch):
     sigs = {s["signal"] for s in rep["stocks"]}
     assert {"STRONG BUY", "BUY", "HOLD", "REDUCE", "SELL"} <= sigs
     assert (tmp_path / "data" / "vertex" / "candles.json").exists()
+
+
+# ---------------------------------------------------------------- V22
+def _walk_panel(n=80, d=900, seed=5, theme=()):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(end="2026-11-20", periods=d)
+    m = rng.normal(0.0003, 0.01, d)
+    t = rng.normal(0, 0.012, d)
+    out = {}
+    for j in range(n):
+        s = f"S{j}"
+        r = m + rng.normal(0, 0.015, d) + (t if s in theme else 0)
+        c = 100 * np.exp(np.cumsum(r))
+        out[s] = pd.DataFrame({"Close": c, "High": c * (1 + np.abs(rng.normal(0, 0.006, d))),
+                               "Low": c * (1 - np.abs(rng.normal(0, 0.006, d))), "Volume": 1e6}, index=idx)
+    out["SPY"] = pd.DataFrame({"Close": 100 * np.exp(np.cumsum(m)), "Volume": 1e7}, index=idx)
+    return out
+
+
+def test_barrier_probabilities_behave():
+    import vertex_ml as ml
+    p = _walk_panel()
+    close, _ = ml.build_panel(p)
+    hi, lo = ml.high_low(p, close)
+    sig = close.pct_change().rolling(63, min_periods=40).std()
+    dates = close.index[300:-30:5]
+    oos = pd.DataFrame([{"date": d, "symbol": f"S{j}", "p_ens": (j % 10) / 10} for d in dates for j in range(80)])
+    ft, fs, valid = ml.first_touches(oos, close, hi, lo, sig)
+    assert valid.mean() > 0.95
+    q = np.ones(len(oos), int)
+    T = ml.barrier_tables(ft[valid], fs[valid], q[valid], np.ones(valid.sum(), int))
+    tgt, stp = T["target"][0, 1], T["stop"][0, 1]
+    assert (np.diff(tgt, axis=0) <= 1e-9).all()        # further target -> less likely to hit it first
+    assert (np.diff(tgt, axis=1) >= -1e-9).all()       # further stop -> more likely the target comes first
+    assert ((tgt + stp) <= 1 + 1e-9).all()
+    i, j = ml.Z_TARGET.index(0.7), ml.Z_STOP.index(0.7)
+    assert abs(tgt[i, j] - stp[i, j]) < 0.08           # symmetric barriers on a random walk ~ coin flip
+    v = ml.barrier_prob(T, "target", 1, 1, 0.8, 0.6)
+    assert 0 < v < 1
+
+
+def test_theme_clusters_find_a_cross_sector_group():
+    import vertex_ml as ml
+    theme = {f"S{j}" for j in (3, 17, 29, 41, 56, 70)}
+    p = _walk_panel(theme=theme)
+    close, _ = ml.build_panel(p)
+    beta = pd.DataFrame(1.0, index=close.index, columns=close.columns)
+    labels, _ = ml.theme_clusters(close, beta)
+    groups = {labels[s] for s in theme}
+    assert len(groups) == 1                             # the planted group is found
+    assert sum(1 for s, g in labels.items() if g in groups) <= len(theme) + 2   # and not much else joins it
+
+
+def test_size_adjustment_prefers_big_company_when_scores_are_close():
+    big = 50 + (95 - 50) * vs.size_reliability(800e9)
+    small = 50 + (100 - 50) * vs.size_reliability(8e9)
+    assert big > small
+    assert vs.size_reliability(None) == 0.8 and vs.size_reliability(5e12) == 1.0
+
+
+def test_trade_plans_are_consistent(tmp_path, monkeypatch):
+    uni = vs.load_universe(tmp_path).head(60)
+    monkeypatch.setattr(vs, "load_universe", lambda root, limit=None: uni)
+    syms = uni["symbol"].tolist() + ["SPY"]
+    monkeypatch.setattr(vs, "download_prices",
+                        lambda s: {x: fake_prices(i, drift=0.0002 + 0.00002 * (i % 20)) for i, x in enumerate(syms)})
+    rng = np.random.default_rng(4)
+    monkeypatch.setattr(vs, "fetch_fundamentals", lambda s, p, w: {x: {
+        "trailing_pe": rng.uniform(8, 40), "forward_pe": rng.uniform(8, 30), "peg": rng.uniform(0.6, 3),
+        "revenue_growth": rng.normal(0.07, 0.08), "profit_margin": rng.uniform(0.03, 0.35),
+        "roe": rng.uniform(0.03, 0.35), "debt_to_equity": rng.uniform(0, 2.5), "beta": rng.uniform(0.6, 1.6),
+        "market_cap": float(rng.uniform(5e9, 2e12)), "currency": "USD"} for x in s})
+    assert vs.run(tmp_path, None, 2) == 0
+    rep = json.loads((tmp_path / "data" / "vertex" / "screener.json").read_text())
+    plans = rep["plans"]
+    assert 1 <= len(plans["picks"]) <= vs.PLAN_PICKS
+    themes = [p["theme"] for p in plans["picks"] if p["theme"]]
+    assert len(themes) == len(set(themes))
+    for p in plans["picks"]:
+        assert p["stop"] < p["buy_lo"] <= p["buy_hi"] < p["t1"] < p["t2"]
+        assert p["signal"] in ("STRONG BUY", "BUY")
+        for k in ("p_t1", "p_t2", "p_stop"):
+            assert p[k] is None or 0 <= p[k] <= 1
+        if p["p_t1"] is not None:
+            assert p["p_t2"] <= p["p_t1"] + 1e-9
+        assert 0 < p["position_pct"] <= vs.MAX_POSITION + 1e-9
+    assert "NaN" not in (tmp_path / "data" / "vertex" / "screener.json").read_text()
