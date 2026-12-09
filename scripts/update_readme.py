@@ -107,6 +107,7 @@ A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 
 - **Fundamental model**: nine factors (valuation, growth, profitability, balance sheet, risk, momentum) ranked within each GICS sector.
 - **Evidence-weighted blend**: the machine-learning share of each score is set every scan by its own out-of-sample t-statistic (25% with no edge, up to 65%).
 - **Trade levels** from volatility (ATR): entry zone, stop and target for every stock.
+- **Six versions of the strategy, tested side by side** over the same years: Focused (25 stocks), Full (top 20%), Size-tilted, Core + strategy (half in the 25 largest companies), Skip crowded themes, and **Buffett-style**: large, profitable US companies ranked half by the model and half by quality, value and low risk (after *Buffett's Alpha*, Frazzini, Kabiller & Pedersen 2018), using SEC filings that are only used once they were public. Every rule was fixed before it was tested.
 - **Crash awareness**: momentum-crowding and market-stress features inside the model, plus risk rules that group stocks into themes by how they move together (catching bets that cross sectors, like chips, data-centre builders and utilities trading as one AI trade) and skip crowded themes and stretched stocks.
 - **One tested rule, shown live**: on the last trading day of each month the strategy holds the model's top 20% (or a focused top 25) in equal weights, keeping a stock while it stays in the top 40% (top 50). The Strategy tab's holdings, trades and month-to-date return come from the same function as the backtest, and every new month's portfolio is saved on the day to build a live record that is never backfilled.
 - **Portfolio construction**: top-ranked names sized by score, volatility and company size, sector and theme caps, Ledoit-Wolf covariance, a volatility target and a market-regime filter.
@@ -177,6 +178,8 @@ Tests: `python -m pytest tests/test_vertex_screener.py` (offline, synthetic data
 | Path | Purpose |
 |---|---|
 | `backend/vertex_screener.py` | Scan pipeline: data, fundamentals, trade levels, scoring, signals, portfolio, report |
+| `backend/vertex_variants.py` | The six strategy versions: rules, weights, backtest and live holdings |
+| `backend/vertex_sec.py` | Point-in-time company financials from SEC EDGAR (XBRL frames) for the Buffett-style version |
 | `backend/vertex_ml.py` | Features, walk-forward training, evaluation, calibration, regime, benchmarks |
 | `terminal/app/vertex/page.tsx` | Terminal UI |
 | `terminal/app/api/vertex/` | API routes: report, candles, live quotes, market snapshot, news, scan |
@@ -185,7 +188,7 @@ Tests: `python -m pytest tests/test_vertex_screener.py` (offline, synthetic data
 
 ## References
 
-Jegadeesh & Titman (1993); Jegadeesh (1990); De Bondt & Thaler (1985); Daniel & Moskowitz (2016), "Momentum Crashes"; Lou & Polk (2022), "Comomentum"; Barroso & Santa-Clara (2015); Moskowitz & Grinblatt (1999); Blitz, Huij & Martens (2011); George & Hwang (2004); Ang, Hodrick, Xing & Zhang (2006); Frazzini & Pedersen (2014); Bali, Cakici & Whitelaw (2011); Amihud (2002); Novy-Marx (2013); Asness, Frazzini & Pedersen (2019); Gu, Kelly & Xiu (2020), "Empirical Asset Pricing via Machine Learning"; Ledoit & Wolf (2004); Lopez de Prado (2018), *Advances in Financial Machine Learning*.
+Jegadeesh & Titman (1993); Jegadeesh (1990); De Bondt & Thaler (1985); Daniel & Moskowitz (2016), "Momentum Crashes"; Lou & Polk (2022), "Comomentum"; Barroso & Santa-Clara (2015); Moskowitz & Grinblatt (1999); Blitz, Huij & Martens (2011); George & Hwang (2004); Ang, Hodrick, Xing & Zhang (2006); Frazzini & Pedersen (2014); Frazzini, Kabiller & Pedersen (2018), "Buffett's Alpha"; Novy-Marx (2013); Bali, Cakici & Whitelaw (2011); Amihud (2002); Novy-Marx (2013); Asness, Frazzini & Pedersen (2019); Gu, Kelly & Xiu (2020), "Empirical Asset Pricing via Machine Learning"; Ledoit & Wolf (2004); Lopez de Prado (2018), *Advances in Financial Machine Learning*.
 """
 
 
