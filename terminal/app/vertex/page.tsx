@@ -1096,6 +1096,187 @@ function Odo({ v, fmt, className }: { v: number | null | undefined; fmt: (x: num
 }
 
 /* ============================================================ 3D market map */
+const SIG_HEX: Record<string, string> = { "STRONG BUY": "#2fd38a", BUY: "#79c9a0", HOLD: "#6f7a9c", REDUCE: "#e8915b", SELL: "#ef5b52" };
+type MapPt = { s: Stock; x: number; y: number; z: number; mom: number; c: string; r: number; hi: boolean; d: number };
+
+function sprite(color: string) {
+  const c = document.createElement("canvas"); c.width = c.height = 64;
+  const g = c.getContext("2d")!, gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, "rgba(255,255,255,0.95)"); gr.addColorStop(0.18, color); gr.addColorStop(0.45, color + "55"); gr.addColorStop(1, color + "00");
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+  return c;
+}
+
+function MarketMap3D({ stocks, highlight, onOpen }: { stocks: Stock[]; highlight: Set<string>; onOpen: (s: string) => void }) {
+  const [wrap, { w, h }] = useSize<HTMLDivElement>();
+  const cv = useRef<HTMLCanvasElement | null>(null);
+  const [tip, setTip] = useState<{ x: number; y: number; p: MapPt } | null>(null);
+  const st = useRef({ yaw: -0.65, pitch: 0.32, drag: null as null | { x: number; y: number; yaw: number; pitch: number; moved: boolean },
+    hover: -1, t0: 0, pause: 0, visible: true, proj: [] as { x: number; y: number; i: number }[] });
+  const pts = useMemo<MapPt[]>(() => {
+    const list = stocks.filter((s) => s.score != null);
+    // rank each axis so the cloud fills the box evenly (the ordering, and so the structure, is unchanged)
+    const rankOf = (vals: number[]) => { const o = vals.map((v, i) => [v, i] as [number, number]).sort((a, b) => a[0] - b[0]);
+      const r = new Array(vals.length).fill(0); o.forEach(([, i], k) => { r[i] = vals.length > 1 ? k / (vals.length - 1) : 0.5; }); return r; };
+    const mom = rankOf(list.map((s) => s.factors?.momentum_6m?.pct ?? (s.ml_score ?? 50) / 100));
+    const qual = rankOf(list.map((s) => s.quality_score ?? 50));
+    const val = rankOf(list.map((s) => s.value_score ?? 50));
+    return list.map((s, i) => {
+      const cap = s.market_cap_usd ?? s.market_cap ?? 2e10;
+      return { s, x: mom[i] * 1.9 - 0.95, y: qual[i] * 1.9 - 0.95, z: val[i] * 1.9 - 0.95, mom: mom[i],
+        c: SIG_HEX[s.signal] || SIG_HEX.HOLD, r: 1.3 + Math.max(0, Math.log10(cap / 4e9)) * 1.25, hi: highlight.has(s.symbol), d: (i * 37) % 500 };
+    });
+  }, [stocks, highlight]);
+  const links = useMemo(() => {
+    const g = new Map<string, number[]>();
+    pts.forEach((p, i) => { if (p.s.theme) g.set(p.s.theme, [...(g.get(p.s.theme) || []), i]); });
+    const out: [number, number, boolean][] = [];
+    g.forEach((ix) => {
+      if (ix.length < 3 || ix.length > 80) return;
+      const seen = new Set<string>();
+      ix.forEach((a) => {
+        let best = -1, bd = 9;
+        ix.forEach((b) => { if (a === b) return; const d = (pts[a].x - pts[b].x) ** 2 + (pts[a].y - pts[b].y) ** 2 + (pts[a].z - pts[b].z) ** 2; if (d < bd) { bd = d; best = b; } });
+        const k = a < best ? `${a}-${best}` : `${best}-${a}`;
+        if (best >= 0 && !seen.has(k)) { seen.add(k); out.push([a, best, !!pts[a].s.theme_crowded]); }
+      });
+    });
+    return out;
+  }, [pts]);
+
+  useEffect(() => {
+    const el = cv.current; if (!el || w < 50 || h < 50) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    el.width = w * dpr; el.height = h * dpr;
+    const ctx = el.getContext("2d")!;
+    const sprites: Record<string, HTMLCanvasElement> = {};
+    Object.values(SIG_HEX).forEach((c) => { sprites[c] = sprite(c); });
+    const still = reducedMotion();
+    const S = st.current; if (!S.t0) S.t0 = performance.now();
+    const io = new IntersectionObserver(([e]) => { S.visible = e.isIntersecting; }, { threshold: 0.05 });
+    io.observe(el);
+    let raf = 0, last = performance.now();
+    const css = getComputedStyle(el);
+    const ink = css.getPropertyValue("--mut").trim() || "#7d87a6";
+    const frame = (t: number) => {
+      raf = requestAnimationFrame(frame);
+      const dt = Math.min(0.05, (t - last) / 1000); last = t;
+      if (!S.visible) return;
+      if (!still && !S.drag && t > S.pause) S.yaw += dt * 0.11;
+      const cy0 = Math.cos(S.yaw), sy0 = Math.sin(S.yaw), cp = Math.cos(S.pitch), sp = Math.sin(S.pitch);
+      const R = Math.min(w * 0.3, h * 0.33), cx = w / 2, cy = h / 2 + h * 0.035, f = 7;
+      const P = (x: number, y: number, z: number) => {
+        const x1 = x * cy0 + z * sy0, z1 = -x * sy0 + z * cy0;
+        const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+        const k = f / (f + z2);
+        return { x: cx + x1 * k * R, y: cy - y2 * k * R, k, z: z2 };
+      };
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      // box and floor grid
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = "rgba(140,160,220,0.13)";
+      const V = [-1, 1];
+      ctx.beginPath();
+      for (const a of V) for (const b of V) {
+        let p = P(-1, a, b), q = P(1, a, b); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
+        p = P(a, -1, b); q = P(a, 1, b); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
+        p = P(a, b, -1); q = P(a, b, 1); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
+      }
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(140,160,220,0.06)";
+      ctx.beginPath();
+      for (let g = -0.5; g <= 0.5; g += 0.5) {
+        let p = P(g, -1, -1), q = P(g, -1, 1); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
+        p = P(-1, -1, g); q = P(1, -1, g); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
+      }
+      ctx.stroke();
+      ctx.font = "600 11px Archivo, system-ui, sans-serif"; ctx.fillStyle = ink; ctx.textAlign = "center";
+      const lab = (x: number, y: number, z: number, s: string) => { const p = P(x, y, z); ctx.fillText(s, p.x, p.y); };
+      lab(1.22, -1, -1, "Momentum +"); lab(-1, 1.1, -1, "Quality +"); lab(-1, -1, 1.25, "Value +");
+      // entrance: points fly out from the centre, slightly staggered
+      const age = still ? 1e9 : t - S.t0;
+      const ease = (k: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, k)), 3);
+      const proj = pts.map((p, i) => { const e = ease((age - p.d) / 1100); return { ...P(p.x * e, p.y * e, p.z * e), i, e }; });
+      // theme links
+      ctx.lineWidth = 0.8;
+      for (const [a, b, hot] of links) {
+        const A = proj[a], B = proj[b];
+        if (A.e < 1 || B.e < 1) continue;
+        ctx.strokeStyle = hot ? "rgba(232,178,91,0.30)" : "rgba(150,170,230,0.10)";
+        ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(B.x, B.y); ctx.stroke();
+      }
+      // points, back to front, additive glow
+      const order = [...proj].sort((a, b) => b.z - a.z);
+      ctx.globalCompositeOperation = "lighter";
+      for (const q of order) {
+        const p = pts[q.i];
+        const sz = p.r * 5.2 * q.k * (q.i === S.hover ? 1.8 : 1) * (0.4 + 0.6 * q.e);
+        ctx.globalAlpha = (0.55 + 0.45 * (1 - (q.z + 1.5) / 3)) * q.e;
+        ctx.drawImage(sprites[p.c], q.x - sz / 2, q.y - sz / 2, sz, sz);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+      // top picks: ring + ticker
+      ctx.font = "700 10.5px Archivo, system-ui, sans-serif"; ctx.textAlign = "left";
+      for (const q of order) {
+        const p = pts[q.i];
+        if (!(p.hi || q.i === S.hover) || q.e < 1) continue;
+        ctx.strokeStyle = q.i === S.hover ? "#ffffff" : "rgba(255,255,255,0.55)"; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(q.x, q.y, p.r * 1.6 * q.k + 3, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = "rgba(235,240,255,0.92)";
+        ctx.fillText(tick(p.s.symbol), q.x + p.r * 1.6 * q.k + 6, q.y + 3.5);
+      }
+      S.proj = proj.map((q) => ({ x: q.x, y: q.y, i: q.i }));
+    };
+    raf = requestAnimationFrame(frame);
+    return () => { cancelAnimationFrame(raf); io.disconnect(); };
+  }, [w, h, pts, links]);
+
+  const pick = (e: React.PointerEvent) => {
+    const r = e.currentTarget.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    let best = -1, bd = 14 * 14;
+    for (const q of st.current.proj) { const d = (q.x - mx) ** 2 + (q.y - my) ** 2; if (d < bd) { bd = d; best = q.i; } }
+    return { best, mx, my };
+  };
+  return (
+    <div ref={wrap} className="vx-map3d"
+      onPointerDown={(e) => { const S = st.current; S.drag = { x: e.clientX, y: e.clientY, yaw: S.yaw, pitch: S.pitch, moved: false }; e.currentTarget.setPointerCapture(e.pointerId); }}
+      onPointerMove={(e) => {
+        const S = st.current;
+        if (S.drag) {
+          const dx = e.clientX - S.drag.x, dy = e.clientY - S.drag.y;
+          if (Math.abs(dx) + Math.abs(dy) > 3) S.drag.moved = true;
+          S.yaw = S.drag.yaw + dx * 0.008; S.pitch = Math.max(-0.2, Math.min(1.1, S.drag.pitch + dy * 0.006));
+          setTip(null); return;
+        }
+        const { best, mx, my } = pick(e);
+        S.hover = best;
+        setTip(best >= 0 ? { x: mx, y: my, p: pts[best] } : null);
+      }}
+      onPointerUp={(e) => {
+        const S = st.current, moved = S.drag?.moved; S.drag = null; S.pause = performance.now() + 2500;
+        if (!moved) { const { best } = pick(e); if (best >= 0) onOpen(pts[best].s.symbol); }
+      }}
+      onPointerLeave={() => { st.current.hover = -1; setTip(null); }}>
+      <canvas ref={cv} style={{ width: w, height: h }} />
+      {tip && (
+        <div className="vx-map-tip" style={{ left: Math.min(tip.x + 14, w - 230), top: Math.max(6, tip.y - 10) }}>
+          <div><b>{tick(tip.p.s.symbol)}</b> <span className={cls("vx-sig", sigCls(tip.p.s.signal))}>{SIG_SHORT[tip.p.s.signal]}</span></div>
+          <div className="vx-muted">{tip.p.s.name}</div>
+          <div className="vx-map-tg">
+            <span>Score <b>{fx(tip.p.s.score, 1)}</b></span>
+            <span>Momentum <b>{Math.round(tip.p.mom * 100)}</b></span>
+            <span>Quality <b>{fmtPctile(tip.p.s.quality_score)}</b></span>
+            <span>Value <b>{fmtPctile(tip.p.s.value_score)}</b></span>
+          </div>
+          {tip.p.s.theme && <div className="vx-muted sm">Moves with {tip.p.s.theme}{tip.p.s.theme_crowded ? " (crowded)" : ""}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+const fmtPctile = (v?: number | null) => (v == null ? "—" : String(Math.round(v)));
+
 /* ============================================================ buy today (trade plans) */
 const capFmt = (v?: number | null) => v == null ? "—" : v >= 1e12 ? `$${(v / 1e12).toFixed(2)}T` : `$${(v / 1e9).toFixed(v >= 1e11 ? 0 : 1)}B`;
 const dayFmt = (d?: string | null) => d ? new Date(d + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "—";
@@ -1297,6 +1478,7 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
     return out;
   }, [ranked, mkt]);
   const key = picks.map((p) => p.symbol).join(",");
+  const hiMemo = useMemo(() => new Set(key.split(",")), [key]);
   useEffect(() => {
     if (!key) return;
     let dead = false;
@@ -1310,6 +1492,7 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
 
   if (!report) return <main className="vx-picks"><h1 className="vx-h1">Today&apos;s top picks</h1><section className="vx-card vx-pad">Run a scan first.</section></main>;
   const s = picks.find((p) => p.symbol === selSym) || picks[0];
+  const hiSet = hiMemo;
   const nItems = s ? news[s.symbol.toUpperCase()] : undefined;
   const rankOf = (x: Stock) => ranked.indexOf(x) + 1;
   const sectors = new Set(picks.map((p) => p.sector)).size;
@@ -1328,6 +1511,20 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
           {(["All", "S&P 500", "TSX 60"] as const).map((m) => <button key={m} className={cls(mkt === m && "on")} onClick={() => { setMkt(m); setSelSym(null); }}>{m}</button>)}
         </div>
       </div>
+
+      <section className="vx-card vx-mapcard">
+        <div className="vx-map-h">
+          <div>
+            <h3>The whole market in 3D</h3>
+            <p className="vx-muted sm">{report.stocks.filter((x) => x.score != null).length} stocks placed by momentum, quality and value. Colour is the model&apos;s signal, size is company value, and faint lines join stocks that move together (amber when the group is crowded). Ringed stocks are today&apos;s picks.</p>
+          </div>
+          <div className="vx-map-leg">
+            {Object.entries(SIG_HEX).map(([k, c]) => <span key={k}><i style={{ background: c, boxShadow: `0 0 8px ${c}` }} />{SIG_SHORT[k]}</span>)}
+          </div>
+        </div>
+        <MarketMap3D stocks={report.stocks} highlight={hiSet} onOpen={onOpen} />
+        <div className="vx-map-foot vx-muted sm">Drag to turn it · hover a dot for details · click to open it in the Strategy Terminal</div>
+      </section>
 
       <div className="vx-pk">
         <section className="vx-card vx-pk-list">
