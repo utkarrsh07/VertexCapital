@@ -15,7 +15,25 @@ type Stock = {
   factors: Record<string, FactorVal>; alpha: number | null; beta_realized: number | null;
   atr: number; atr_pct: number; sma20: number; sma50: number;
   entry: number; stop: number; target: number; rr: number | null; spark: number[];
+  rank?: number | null; rank_prev?: number | null; adj_score?: number | null; market_cap_usd?: number | null;
+  theme?: string | null; theme_crowded?: boolean; theme_stressed?: boolean; stretched?: boolean; stretch_why?: string | null;
 };
+type PlanPick = {
+  symbol: string; name: string; sector: string; index: string; currency: string; market_cap_usd: number | null;
+  score: number; adj_score: number; signal: string; ml_quintile: number | null; theme: string | null;
+  price: number; buy_lo: number; buy_hi: number; buy_mid: number; stop: number; t1: number; t2: number;
+  gain_t1: number; gain_t2: number; loss_stop: number; p_t1?: number | null; p_t2?: number | null; p_stop?: number | null;
+  p_t1_base?: number | null; position_pct: number | null; hold_days: number; hold_until: string; earnings_date: string | null;
+  flags: string[]; drivers: [string, number][];
+};
+type Plans = {
+  as_of: string; hold_days: number; hold_until: string; vol_state: string; regime: string | null; exposure: number;
+  risk_per_trade: number; momentum_stress: boolean; picks: PlanPick[];
+  skipped: { symbol: string; name: string; score: number; adj_score: number; reason: string }[]; rules: string[];
+  probability: { setups: number; first: string; last: string;
+    calibration: { brier: number; brier_base: number; test_from: string; mean_abs_gap: number | null; bins: { predicted: number; actual: number; n: number }[] } } | null;
+};
+type Theme = { id: number; label: string; size: number; sectors: number; crowded: boolean; stressed: boolean; ret_1m: number | null; members: string[] };
 type Holding = { symbol: string; name: string; sector: string; weight: number; value: number; shares: number; price: number; score: number };
 type Report = {
   version: string; status: string; generated_utc: string; price_date: string; source: string;
@@ -23,11 +41,13 @@ type Report = {
   factors: { key: string; label: string; weight: number; higher_is_better: boolean; group: string }[];
   coverage: Record<string, number>; signals: Record<string, number>;
   methodology: Record<string, string>; stocks: Stock[]; ml: MLReport | null; regime: Regime | null;
+  plans?: Plans; themes?: Theme[]; prev_scan_date?: string | null;
   portfolio: { capital: number; cash_weight: number; holdings: Holding[];
     trailing: { period: string; portfolio: number; benchmark: number | null }[]; trailing_note: string };
 };
 type Candle = [string, number, number, number, number, number];
-type Regime = { state: string; exposure: number; spy_vs_200d: number; vol_20d: number; drawdown_52w: number };
+type Regime = { state: string; exposure: number; spy_vs_200d: number; vol_20d: number; drawdown_52w: number;
+  vol_state?: string; momentum_1m?: number; momentum_vol?: number; momentum_vol_normal?: number; momentum_stress?: boolean };
 type PerfStats = { cagr: number; vol: number; sharpe: number | null; max_dd: number; hit: number; months: number };
 type MLReport = {
   models: string[]; ensemble: string; features: { key: string; label: string }[]; horizon_days: number;
@@ -1016,6 +1036,192 @@ function PickChart({ symbol, s, live }: { symbol: string; s: Stock; live: number
   );
 }
 
+/* ============================================================ buy today (trade plans) */
+const capFmt = (v?: number | null) => v == null ? "—" : v >= 1e12 ? `$${(v / 1e12).toFixed(2)}T` : `$${(v / 1e9).toFixed(v >= 1e11 ? 0 : 1)}B`;
+const dayFmt = (d?: string | null) => d ? new Date(d + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "—";
+
+function Ladder({ p, live }: { p: PlanPick; live: number }) {
+  const lo = Math.min(p.stop, live) * 0.994, hi = Math.max(p.t2, live) * 1.006;
+  const x = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`;
+  const inZone = live >= p.buy_lo && live <= p.buy_hi;
+  return (
+    <div className="vx-lad">
+      <div className="vx-lad-track">
+        <span className="vx-lad-risk" style={{ left: x(p.stop), width: `calc(${x(p.buy_lo)} - ${x(p.stop)})` }} />
+        <span className="vx-lad-buy" style={{ left: x(p.buy_lo), width: `calc(${x(p.buy_hi)} - ${x(p.buy_lo)})` }} />
+        <span className="vx-lad-sell" style={{ left: x(p.t1), width: `calc(${x(p.t2)} - ${x(p.t1)})` }} />
+        <i className="vx-lad-tick dn" style={{ left: x(p.stop) }} />
+        <i className="vx-lad-tick" style={{ left: x(p.t1) }} />
+        <i className="vx-lad-tick" style={{ left: x(p.t2) }} />
+        <b className={cls("vx-lad-now", inZone && "in")} style={{ left: x(live) }} title={`Now ${fx(live)}`} />
+      </div>
+      <div className="vx-lad-lab">
+        <span style={{ left: x(p.stop) }}><em className="dn">Stop</em>{fx(p.stop)}<small>{pct(p.loss_stop, 1)}</small></span>
+        <span style={{ left: x((p.buy_lo + p.buy_hi) / 2) }} className="mid"><em className="vx-acc">Buy</em>{fx(p.buy_lo)}–{fx(p.buy_hi)}</span>
+        <span style={{ left: x((p.t1 + p.t2) / 2) }} className="mid"><em className="up">Sell</em>{fx(p.t1)}–{fx(p.t2)}<small>{pct(p.gain_t1, 1)} to {pct(p.gain_t2, 1)}</small></span>
+      </div>
+    </div>
+  );
+}
+
+function ProbRow({ label, v, tone }: { label: React.ReactNode; v?: number | null; tone: "up" | "dn" | "up2" }) {
+  return (
+    <div className="vx-pr">
+      <span>{label}</span>
+      <i><em className={tone} style={{ width: `${(v ?? 0) * 100}%` }} /></i>
+      <b className={tone === "dn" ? "dn" : "up"}>{v == null ? "—" : `${Math.round(v * 100)}%`}</b>
+    </div>
+  );
+}
+
+function BuyToday({ report, px, onOpen }: { report: Report | null; px: (s: Stock) => number; onOpen: (s: string) => void }) {
+  const plans = report?.plans;
+  if (!report || !plans) {
+    return (
+      <main className="vx-picks vx-bt">
+        <h1 className="vx-h1">What I&apos;d buy today</h1>
+        <section className="vx-card vx-pad">Trade plans appear after the next scan. Press <b>Run Scan</b> (the first V22 scan downloads 27 years of prices, about 30 to 40 minutes).</section>
+      </main>
+    );
+  }
+  const bySym = new Map(report.stocks.map((s) => [s.symbol, s]));
+  const live = (p: PlanPick) => { const s = bySym.get(p.symbol); return s ? px(s) : p.price; };
+  const reg = report.regime;
+  const cal = plans.probability?.calibration;
+  const typical = cal?.bins.find((b) => b.predicted >= 0.4 && b.predicted < 0.6) || cal?.bins[Math.floor((cal?.bins.length || 1) / 2)];
+  const hot = (report.themes || []).filter((t) => t.crowded || t.stressed).slice(0, 4);
+  const stressed = plans.momentum_stress || reg?.state !== "RISK-ON";
+  return (
+    <main className="vx-picks vx-bt">
+      <div className="vx-mhead">
+        <div>
+          <h1 className="vx-h1">What I&apos;d buy today</h1>
+          <p className="vx-sub2">
+            {plans.picks.length} trade plans from the {dayFmt(plans.as_of)} scan · hold about 30 days, until <b>{dayFmt(plans.hold_until)}</b> ({plans.hold_days} trading days) · research, not advice
+          </p>
+        </div>
+        <div className="vx-bt-state">
+          <span>Market <b className={reg?.state === "RISK-ON" ? "up" : reg?.state === "RISK-OFF" ? "dn" : "vx-acc"}>{(reg?.state || "n/a").replace("-", " ").toLowerCase()}</b></span>
+          <span>Volatility <b className={plans.vol_state === "stressed" ? "dn" : plans.vol_state === "calm" ? "up" : ""}>{plans.vol_state}</b></span>
+          <span>Momentum <b className={plans.momentum_stress ? "dn" : "up"}>{plans.momentum_stress ? "unwinding" : "normal"}</b></span>
+        </div>
+      </div>
+
+      {stressed && (
+        <div className="vx-bt-warn">
+          {plans.momentum_stress && reg?.momentum_1m != null
+            ? <>Recent winners are falling together: stocks with the strongest 12-month runs trailed the weakest by {pct(-reg.momentum_1m, 1, false)} this month. </>
+            : <>The market is not in a clean uptrend (S&amp;P 500 {pct(reg?.spy_vs_200d, 1)} vs its 200-day average, {pct(reg?.drawdown_52w, 1)} from its high). </>}
+          Position sizes are cut to {Math.round(plans.exposure * 100)}% of normal and crowded themes are skipped.
+        </div>
+      )}
+
+      <div className="vx-bt-list">
+        {plans.picks.map((p, i) => {
+          const now = live(p);
+          const st = now < p.buy_lo ? "Below the buy zone: wait for it to stabilise" : now > p.buy_hi * 1.01 ? "Above the buy zone: wait for a pullback" : "In the buy zone";
+          return (
+            <section key={p.symbol} className="vx-card vx-bt-card">
+              <div className="vx-bt-id">
+                <span className="vx-bt-n">{i + 1}</span>
+                <div>
+                  <button className="vx-bt-t" onClick={() => onOpen(p.symbol)} title="Open in Strategy Terminal">{tick(p.symbol)}</button>
+                  <div className="vx-bt-name">{p.name}</div>
+                  <div className="vx-muted sm">{short(p.sector)} · {capFmt(p.market_cap_usd)}{p.index === "TSX 60" ? " · TSX" : ""}</div>
+                  <div className="vx-bt-sc">
+                    <span className={cls("vx-sig", sigCls(p.signal))}>{SIG_SHORT[p.signal]}</span>
+                    <span>Score <b>{fx(p.score, 1)}</b>{Math.abs(p.adj_score - p.score) >= 0.5 && <small> · size-adjusted {fx(p.adj_score, 1)}</small>}</span>
+                  </div>
+                </div>
+              </div>
+              <div className="vx-bt-mid">
+                <div className="vx-bt-now"><span>Now <b><Tween v={now} fmt={(x) => fx(x)} /></b> {p.currency}</span><span className={cls("vx-muted", now >= p.buy_lo && now <= p.buy_hi * 1.01 && "vx-acc")}>{st}</span></div>
+                <Ladder p={p} live={now} />
+                <div className="vx-bt-meta">
+                  <span>Position <b>{p.position_pct == null ? "—" : `${Math.round(p.position_pct * 100)}%`}</b> of the portfolio{p.position_pct != null && <> (a stop-out costs about {pct(p.position_pct * Math.abs(p.loss_stop), 1, false)})</>}</span>
+                  {p.flags.map((f) => <span key={f} className="vx-bt-flag">{f}</span>)}
+                </div>
+              </div>
+              <div className="vx-bt-prob">
+                <div className="vx-bt-ph">By {dayFmt(p.hold_until)}, historically</div>
+                <ProbRow label={<>Reaches {fx(p.t1)} first</>} v={p.p_t1} tone="up" />
+                <ProbRow label={<>Reaches {fx(p.t2)} first</>} v={p.p_t2} tone="up2" />
+                <ProbRow label={<>Hits the stop first</>} v={p.p_stop} tone="dn" />
+                {p.p_t1_base != null && p.p_t1 != null && (
+                  <div className="vx-bt-base">Average stock with the same setup: {Math.round(p.p_t1_base * 100)}% ({p.p_t1 - p.p_t1_base >= 0 ? "+" : "−"}{Math.abs(Math.round((p.p_t1 - p.p_t1_base) * 100))} pts for this model rank)</div>
+                )}
+              </div>
+              {!!p.drivers?.length && (
+                <div className="vx-bt-why">
+                  {p.drivers.slice(0, 4).map(([n, v]) => <span key={n} className={v >= 0 ? "up" : "dn"}>{v >= 0 ? "+" : "−"} {n}</span>)}
+                </div>
+              )}
+            </section>
+          );
+        })}
+        {!plans.picks.length && <section className="vx-card vx-pad">No stock passed the risk rules today. Holding cash is a valid answer.</section>}
+      </div>
+
+      <div className="vx-bt-cols">
+        <section className="vx-card vx-pad">
+          <h3>High scorers I passed on</h3>
+          <table className="vx-mtab vx-bt-skip">
+            <thead><tr><th>Stock</th><th>Score</th><th>Why not</th></tr></thead>
+            <tbody>
+              {plans.skipped.map((k) => (
+                <tr key={k.symbol} onClick={() => onOpen(k.symbol)}>
+                  <td><b>{tick(k.symbol)}</b><small className="vx-muted"> {k.name}</small></td>
+                  <td>{fx(k.score, 1)}</td>
+                  <td>{k.reason}</td>
+                </tr>
+              ))}
+              {!plans.skipped.length && <tr><td colSpan={3} className="vx-muted">None: the top scorers all passed the rules.</td></tr>}
+            </tbody>
+          </table>
+          {!!hot.length && (
+            <>
+              <h3 className="vx-bt-h3b">Crowded or falling themes</h3>
+              <ul className="vx-bt-themes">
+                {hot.map((t) => (
+                  <li key={t.id}>
+                    <b>{t.label}</b>
+                    <span className="vx-muted">{t.size} stocks across {t.sectors} sector{t.sectors > 1 ? "s" : ""}</span>
+                    <span className={(t.ret_1m ?? 0) >= 0 ? "up" : "dn"}>{pct(t.ret_1m, 1)} 1M</span>
+                    <span className="vx-bt-tags">{t.crowded && <i>crowded</i>}{t.stressed && <i className="dn">falling</i>}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </section>
+        <section className="vx-card vx-pad vx-bt-how">
+          <h3>How these are chosen</h3>
+          <ul>{plans.rules.map((r) => <li key={r}>{r}</li>)}</ul>
+          <h3 className="vx-bt-h3b">Where the probabilities come from</h3>
+          {plans.probability ? (
+            <p>
+              Each number is how often the same setup worked in the past: {plans.probability.setups.toLocaleString()} out-of-sample setups from {plans.probability.first.slice(0, 4)} to {plans.probability.last.slice(0, 4)},
+              matched on model rank, market volatility and how far the target and stop are in units of the stock&apos;s own volatility. A stock bought in the zone either reaches the target, hits the stop, or neither by the end date.
+              {typical && cal && <> Checked on {cal.test_from.slice(0, 4)} onward, which the tables never saw: setups rated about {Math.round(typical.predicted * 100)}% worked {Math.round(typical.actual * 100)}% of the time.</>}
+            </p>
+          ) : <p className="vx-muted">Not enough history in this scan to estimate probabilities.</p>}
+          {cal && !!cal.bins.length && (
+            <div className="vx-bt-cal">
+              {cal.bins.map((b) => (
+                <div key={b.predicted} title={`${b.n.toLocaleString()} setups`}>
+                  <i style={{ height: `${b.actual * 100}%` }} /><em style={{ bottom: `${b.predicted * 100}%` }} />
+                  <span>{Math.round(b.predicted * 100)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {cal && <div className="vx-muted sm">Bars: how often it actually happened. Lines: what the tables predicted. Labels: predicted %. Same survivorship caveat as the Model tab: failed companies are missing, so real odds are a little lower.</div>}
+        </section>
+      </div>
+    </main>
+  );
+}
+
 function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: Stock) => number; chg: (s: Stock) => number | null; onOpen: (s: string) => void }) {
   const [mkt, setMkt] = useState<"All" | "S&P 500" | "TSX 60">("All");
   const [news, setNews] = useState<Record<string, NewsItem[]>>({});
@@ -1461,7 +1667,7 @@ export default function VertexPage() {
   const [report, setReport] = useState<Report | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [savedLog, setSavedLog] = useState<string[]>([]);
-  const [view, setView] = useState<"terminal" | "dashboard" | "market" | "model" | "options">("terminal");
+  const [view, setView] = useState<"terminal" | "dashboard" | "buy" | "market" | "model" | "options">("terminal");
   const [universe, setUniverse] = useState("All");
   const [sel, setSel] = useState<string | null>(null);
   const [candles, setCandles] = useState<Candle[]>([]);
@@ -1686,6 +1892,7 @@ export default function VertexPage() {
         <div className="vx-brand">{I.logo}<span>Vertex<b>Capital</b></span></div>
         <nav className="vx-tabs">
           <button className={cls(view === "dashboard" && "on")} onClick={() => setView("dashboard")}>{I.dash}Top Picks</button>
+          <button className={cls(view === "buy" && "on")} onClick={() => setView("buy")}>{I.dash}Buy Today</button>
           <button className={cls(view === "market" && "on")} onClick={() => setView("market")}>{I.grid}Market</button>
           <button className={cls(view === "terminal" && "on")} onClick={() => setView("terminal")}>{I.term}Strategy Terminal</button>
           <button className={cls(view === "options" && "on")} onClick={() => setView("options")}>{I.term}Options Lab</button>
@@ -1708,13 +1915,23 @@ export default function VertexPage() {
         </div>
       </header>
 
+      {report && !scanning && (() => {
+        const age = Math.floor((Date.now() - new Date(report.price_date + "T21:00:00").getTime()) / 86400000);
+        return age >= 4 ? (
+          <div className="vx-banner">
+            Scores are from the {dayFmt(report.price_date)} scan ({age} days old). Live prices update on their own, but scores and rankings only change when you press <b>Run Scan</b>.
+          </div>
+        ) : null;
+      })()}
       {loaded && !report && !scanning && (
         <div className="vx-banner">
           No scan data found yet. Click <b>Run Scan</b> to pull prices and fundamentals for the S&amp;P 500 + TSX 60 (first run takes a few minutes; later runs use a 24h cache).
         </div>
       )}
 
-      {view === "options" ? (
+      {view === "buy" ? (
+        <BuyToday report={report} px={px} onOpen={(sym) => { setSel(sym); setView("terminal"); }} />
+      ) : view === "options" ? (
         <OptionsLab report={report} px={px} onOpen={(sym) => { setSel(sym); setView("terminal"); }} />
       ) : view === "model" ? (
         <ModelView report={report} />
@@ -1778,7 +1995,15 @@ export default function VertexPage() {
                 <div className="vx-list">
                   {ranked.map((s) => (
                     <button key={s.symbol} className={cls("vx-li", s.symbol === sel && "sel")} onClick={() => setSel(s.symbol)}>
-                      <span className="vx-li-s"><Badge s={s} size={16} /><b>{tick(s.symbol)}</b><span className="vx-muted">{s.index === "TSX 60" ? "TSX" : "US"}</span></span>
+                      <span className="vx-li-s"><Badge s={s} size={16} /><b>{tick(s.symbol)}</b>
+                        <span className="vx-muted">{s.index === "TSX 60" ? "TSX" : "US"}{s.market_cap_usd ? ` · ${s.market_cap_usd >= 1e12 ? `$${(s.market_cap_usd / 1e12).toFixed(1)}T` : `$${Math.round(s.market_cap_usd / 1e9)}B`}` : ""}</span>
+                        {rankMode === "score" && s.rank != null && s.rank_prev != null && s.rank_prev !== s.rank && (
+                          <small className={cls("vx-rk", s.rank < s.rank_prev ? "up" : "dn")} title={`Rank ${s.rank}, was ${s.rank_prev} in the previous scan`}>
+                            {s.rank < s.rank_prev ? "▲" : "▼"}{Math.abs(s.rank_prev - s.rank)}
+                          </small>
+                        )}
+                        {(s.stretched || s.theme_crowded) && <i className="vx-risk-dot" title={s.stretched ? `Stretched: ${s.stretch_why}` : `Crowded theme: ${s.theme}`} />}
+                      </span>
                       <span className={cls("vx-sig", sigCls(s.signal))}>{SIG_SHORT[s.signal] || "—"}</span>
                       <span className="vx-num">{fx(s[rankMode] as number, 1)}<small className={cls("vx-lc", (chg(s) || 0) >= 0 ? "up" : "dn")}>{pct(chg(s), 1)}</small></span>
                     </button>
@@ -1812,6 +2037,12 @@ export default function VertexPage() {
                     </div>
                   )}
                   <div className="vx-frow-p">Expected excess and hit rate are this quintile&apos;s averages in out-of-sample testing, not a promise.</div>
+                  {(stock.theme || stock.stretched) && (
+                    <div className="vx-riskbox">
+                      {stock.theme && <div><span>Moves with</span><b>{stock.theme}</b>{(stock.theme_crowded || stock.theme_stressed) && <em className="dn">{[stock.theme_crowded && "crowded", stock.theme_stressed && "falling"].filter(Boolean).join(", ")}</em>}</div>}
+                      {stock.stretched && <div><span>Stretched</span><b>{stock.stretch_why}</b></div>}
+                    </div>
+                  )}
                 </div>
                 <div className="vx-fsub">Fundamental factors</div>
                 {report?.factors.map((f) => {
