@@ -475,6 +475,54 @@ def clean(v, nd=4):
     return round(f, nd) if math.isfinite(f) else None
 
 
+def live_record(root: Path, strategy: dict | None, prices: dict[str, pd.DataFrame]) -> dict | None:
+    """Saves each new month-end portfolio the first time a scan sees it, then scores the saved portfolios
+    with later prices. Nothing is ever backfilled: the record only contains portfolios recorded on the day.
+    Lives in track_record/ (not data/) so it is committed to git, whose timestamps show when each was recorded."""
+    if not strategy:
+        return None
+    path = root / "track_record" / "strategy_live.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        rec = json.loads(path.read_text())
+    except Exception:
+        rec = {"started": strategy["last_rebalance"], "entries": []}
+    have = {e["rebalance"] for e in rec["entries"]}
+    rb = strategy["last_rebalance"]
+    if rb not in have and (not rec["entries"] or rb > rec["entries"][-1]["rebalance"]):
+        rec["entries"].append({"rebalance": rb, "recorded": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                               **{k: [h["symbol"] for h in m["holdings"]] for k, m in strategy["modes"].items()}})
+        path.write_text(json.dumps(rec, indent=1))
+
+    def close_on(sym, d):
+        df = prices.get(sym)
+        if df is None or df.empty:
+            return None
+        c = df["Close"]
+        c = c[c.index <= pd.Timestamp(d)]
+        return float(c.iloc[-1]) if len(c) else None
+
+    universe = [x for x in prices if x != BENCHMARK]
+    months = []
+    for i, e in enumerate(rec["entries"]):
+        end = rec["entries"][i + 1]["rebalance"] if i + 1 < len(rec["entries"]) else None
+        to = end or strategy["as_of"]
+        row = {"from": e["rebalance"], "to": to, "complete": end is not None}
+
+        def basket(syms):
+            r = [(b / a - 1) for a, b in ((close_on(x, e["rebalance"]), close_on(x, to)) for x in syms) if a and b]
+            return float(np.mean(r)) if r else None
+        for k in ("full", "focused"):
+            row[k] = basket(e.get(k, []))
+        row["spy"] = basket([BENCHMARK])
+        row["universe"] = basket(universe)
+        months.append(row)
+    done = [m for m in months if m["complete"]]
+    comp = lambda k: float(np.prod([1 + (m[k] or 0) for m in done]) - 1) if done else None
+    return {"started": rec["started"], "months": months,
+            "total": {k: comp(k) for k in ("full", "focused", "spy", "universe")}, "completed": len(done)}
+
+
 def _json_safe(o):
     """Browsers cannot parse NaN/Infinity, so any that slip through become null."""
     if isinstance(o, float):
@@ -670,6 +718,10 @@ def run(root: Path, limit: int | None, workers: int) -> int:
                       "In a risk-off market regime, STRONG BUY also requires price above the 50-day average.",
             "portfolio": pstats.get("method", "") if len(port) else "",
             "alpha": "Jensen's alpha vs SPY from 1 year of daily returns, annualised. Descriptive, not predictive.",
+            "strategy": "On the last trading day of each month, rank every stock by the machine-learning model. Full: hold the "
+                        "top 20% in equal weights, keep a holding while it stays in the top 40%, and fill empty places from the "
+                        "best-ranked stocks not held. Focused: the same with 25 stocks, kept while in the top 50. 10 bps per "
+                        "trade. The Strategy tab's holdings are produced by the same code as the Model tab's backtest.",
             "crash risk": "Three layers. (1) The model sees momentum crowding (each stock's beta to a long-short momentum factor), "
                           "3-year reversal, and the market's volatility and drawdown, so it can learn that crowded winners do worse "
                           "when markets are stressed; this is tested walk-forward like every other feature. (2) Themes: stocks are "
@@ -713,6 +765,16 @@ def run(root: Path, limit: int | None, workers: int) -> int:
         candles[s] = [[d.strftime("%Y-%m-%d"), round(float(o), 2), round(float(h), 2), round(float(l), 2),
                        round(float(c), 2), int(v) if not pd.isna(v) else 0]
                       for d, o, h, l, c, v in zip(t.index, t["Open"], t["High"], t["Low"], t["Close"], t["Volume"])]
+    strategy = ml_res.get("strategy") if ml_res else None
+    if strategy:
+        try:
+            strategy["live"] = live_record(root, strategy, prices)
+        except Exception as exc:
+            log("STRATEGY", f"live record skipped: {type(exc).__name__}: {exc}")
+        for k, m in strategy["modes"].items():
+            log("STRATEGY", f"{k:<8} {m['names']} holdings since {strategy['last_rebalance']}: "
+                            f"{len(m['buys'])} buys, {len(m['sells'])} sells (next rebalance {strategy['next_rebalance']})")
+    report["strategy"] = strategy
     (outdir / "screener.json").write_text(json.dumps(_json_safe(report)))
     (outdir / "candles.json").write_text(json.dumps(candles))
     log("DONE", f"wrote {outdir / 'screener.json'}  ({len(stocks)} stocks, {len(port)} holdings)")
