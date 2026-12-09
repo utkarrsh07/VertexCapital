@@ -32,10 +32,11 @@ import time
 import numpy as np
 import pandas as pd
 
-HORIZON = 21              # sessions per rebalance / label horizon
+HORIZON = 21              # ~sessions per month (trade-plan horizon, annualisation)
 MIN_TRAIN_DATES = 24      # months of history before the first out-of-sample month
 RETRAIN_EVERY = 3         # re-fit every N months
 COST_BPS = 10.0           # one-way transaction cost
+FOCUSED_N = 25            # the concentrated variant holds 25 names (keeps them while they stay in the top 50)
 MIN_NAMES = 50            # skip dates with fewer usable stocks
 
 FEATURES = [
@@ -72,9 +73,6 @@ STATE = [
 FEATURE_LABEL = dict(FEATURES + STATE)
 MODEL_COLS = [k for k, _ in FEATURES] + [k for k, _ in STATE]
 
-# Trade-plan probabilities: barrier grid in units of the stock's own volatility over the horizon.
-Z_TARGET = [0.3, 0.5, 0.7, 0.9, 1.2, 1.5, 2.0]
-Z_STOP = [0.3, 0.5, 0.7, 1.0, 1.4]
 VOL_STATES = [(0.0, 0.14, "calm"), (0.14, 0.22, "normal"), (0.22, 9.0, "stressed")]   # S&P 500 20-day volatility
 
 
@@ -85,13 +83,6 @@ def build_panel(prices: dict[str, pd.DataFrame], bench: str = "SPY"):
     volume = pd.DataFrame({s: d["Volume"] for s, d in prices.items()}).reindex(idx)
     close = close.ffill(limit=3)
     return close, volume
-
-
-def high_low(prices: dict[str, pd.DataFrame], close: pd.DataFrame):
-    """Daily highs/lows aligned to the close panel (falls back to the close when a source has no OHLC)."""
-    hi = pd.DataFrame({s: (d["High"] if "High" in d else d["Close"]) for s, d in prices.items()}).reindex(close.index)
-    lo = pd.DataFrame({s: (d["Low"] if "Low" in d else d["Close"]) for s, d in prices.items()}).reindex(close.index)
-    return hi.fillna(close)[close.columns], lo.fillna(close)[close.columns]
 
 
 def _rsi(close: pd.DataFrame, n: int = 14) -> pd.DataFrame:
@@ -181,15 +172,31 @@ def _xs_rank(df: pd.DataFrame) -> pd.DataFrame:
     return df.rank(axis=1, pct=True) - 0.5
 
 
-def build_dataset(close, volume, sectors, bench="SPY"):
+def rebalance_calendar(index: pd.DatetimeIndex, today: pd.Timestamp | None = None) -> list[pd.Timestamp]:
+    """Last trading day of every completed month in the data. The month the data ends in only counts as
+    complete once the calendar has moved past it, so the schedule never depends on the day you scan."""
+    today = pd.Timestamp(today or pd.Timestamp.now()).normalize()
+    s = pd.Series(index, index=index)
+    ends = list(s.groupby([index.year, index.month]).max())
+    last = index[-1]
+    if ends and ends[-1] == last and (last.year, last.month) >= (today.year, today.month):
+        ends = ends[:-1]                       # this month is still running
+    return [pd.Timestamp(d) for d in ends]
+
+
+def period_returns(series, dates: list[pd.Timestamp]):
+    """Return from each rebalance date to the next one (NaN for the last, whose month is not over)."""
+    at = series.reindex(dates)
+    return at.shift(-1) / at - 1
+
+
+def build_dataset(close, volume, sectors, bench="SPY", today=None):
     feats, beta, umd = compute_features(close, volume, sectors, bench)
     state = market_state(close[bench])
     stocks = [c for c in close.columns if c != bench]
-    fwd = close[stocks].shift(-HORIZON) / close[stocks] - 1
-    n = len(close)
-    # sample dates every HORIZON sessions, anchored on the LAST date so the newest month is predictable
-    pos = list(range(n - 1, 251, -HORIZON))[::-1]
-    dates = close.index[pos]
+    rb = [d for d in rebalance_calendar(close.index, today) if close.index.get_loc(d) >= 252]
+    fwd = period_returns(close[stocks], rb)          # month-end to next month-end
+    dates = rb + ([close.index[-1]] if close.index[-1] not in rb else [])   # + today's cross-section for live scores
     rows = []
     for d in dates:
         X = pd.DataFrame({k: feats[k].loc[d, stocks] for k, _ in FEATURES})
@@ -205,7 +212,7 @@ def build_dataset(close, volume, sectors, bench="SPY"):
         Xr["mkt_dd"] = float(st["mkt_dd"]) if pd.notna(st["mkt_dd"]) else 0.0
         Xr["mom_x_stress"] = Xr["mom_12_1"] * stress
         Xr["crowd_x_stress"] = Xr["crowd"] * stress
-        y = fwd.loc[d, X.index]
+        y = fwd.loc[d, X.index] if d in fwd.index else pd.Series(np.nan, index=X.index)
         ex = y - y.median()
         out = Xr.copy()
         out["date"] = d
@@ -215,6 +222,8 @@ def build_dataset(close, volume, sectors, bench="SPY"):
         out["target"] = ex.rank(pct=True).values - 0.5
         rows.append(out)
     data = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    have = set(data["date"]) if len(data) else set()
+    data.attrs["rebalance_dates"] = [d for d in rb if d in have]
     return data, feats, beta, umd, state
 
 
@@ -280,6 +289,48 @@ def walk_forward(data: pd.DataFrame, log=print) -> pd.DataFrame:
     return res
 
 
+def portfolio_path(frames: list, n_hold: int | None = None) -> list[dict]:
+    """THE strategy rule, used for both the backtest and the live portfolio.
+    Each month, rank stocks by the model score (p_ens). Full: buy the top 20%, keep a holding while it stays in the
+    top 40%, refill to 20% from the best-ranked stocks not held. Focused: the same with 25 names, kept while in the
+    top 50. Equal weight. Returns one record per date: members, buys, sells, ranks, turnover and entry dates."""
+    out, prev, since = [], None, {}
+    for d, g in frames:
+        g = g.sort_values("p_ens", ascending=False).reset_index(drop=True)
+        n = len(g)
+        rank = {s_: i + 1 for i, s_ in enumerate(g["symbol"])}
+        if n_hold:
+            target, keep_cut = min(n_hold, n), 2 * n_hold
+        else:
+            target, keep_cut = int(round(n * 0.2)), int(round(n * 0.4))
+        if prev is None:
+            mem = set(g["symbol"].head(target))
+        else:
+            keep = {s_ for s_ in prev if rank.get(s_, 10**9) <= keep_cut}
+            fill = [s_ for s_ in g["symbol"] if s_ not in keep]
+            mem = keep | set(fill[: max(0, target - len(keep))])
+        buys = sorted(mem - (prev or set()), key=lambda x: rank[x])
+        sells = sorted((prev or set()) - mem, key=lambda x: rank.get(x, 10**9))
+        for s_ in buys:
+            since[s_] = d
+        for s_ in sells:
+            since.pop(s_, None)
+        turn = 1.0 if prev is None else 1 - len(mem & prev) / max(len(mem), 1)
+        out.append({"date": d, "members": mem, "buys": buys, "sells": sells, "rank": rank, "n": n,
+                    "target": target, "keep_cut": keep_cut, "turnover": turn, "since": dict(since)})
+        prev = mem
+    return out
+
+
+def _path_returns(path: list[dict], frames: list) -> pd.Series:
+    rets, idx = [], []
+    for rec, (d, g) in zip(path, frames):
+        r = g.loc[g["symbol"].isin(rec["members"]), "fwd"].mean()
+        rets.append(r - 2 * rec["turnover"] * COST_BPS / 1e4)       # sell + buy
+        idx.append(d)
+    return pd.Series(rets, index=idx)
+
+
 def evaluate(oos: pd.DataFrame, bench_fwd: pd.Series, others: dict[str, pd.Series] | None = None) -> dict:
     by = oos.groupby("date")
     ic = {m: by.apply(lambda g, m=m: _spearman(g[f"p_{m}"], g["fwd_ex"]), include_groups=False) for m in ("ridge", "gbm", "ens")}
@@ -288,23 +339,13 @@ def evaluate(oos: pd.DataFrame, bench_fwd: pd.Series, others: dict[str, pd.Serie
     oos["q"] = by["p_ens"].transform(lambda s: pd.qcut(s.rank(method="first"), 5, labels=False) + 1)
     qret = oos.groupby(["date", "q"])["fwd"].mean().unstack()
     ew = by["fwd"].mean()
-    # strategy: top quintile with a turnover buffer (hold names while they stay in the top 40%,
-    # refill from the top quintile) - a standard rule to avoid paying costs for small rank changes
-    prev, cost, rets, idx = None, [], [], []
-    for d, g in oos.groupby("date"):
-        target = int((g["q"] == 5).sum())
-        if prev is None:
-            mem = set(g.loc[g["q"] == 5, "symbol"])
-        else:
-            keep = set(g.loc[(g["q"] >= 4) & g["symbol"].isin(prev), "symbol"])
-            fill = [s_ for s_ in g.sort_values("p_ens", ascending=False)["symbol"] if s_ not in keep]
-            mem = keep | set(fill[: max(0, target - len(keep))])
-        turn = 1.0 if prev is None else 1 - len(mem & prev) / max(len(mem), 1)
-        cost.append(2 * turn * COST_BPS / 1e4)    # sell + buy
-        rets.append(g.loc[g["symbol"].isin(mem), "fwd"].mean())
-        idx.append(d)
-        prev = mem
-    top_net = pd.Series(rets, index=idx) - pd.Series(cost, index=idx)
+    # strategy: top 20% with a turnover buffer (hold names while they stay in the top 40%). The same function
+    # builds the live portfolio, so the backtest and what the app shows today cannot drift apart.
+    frames = list(oos.groupby("date"))
+    path = portfolio_path(frames)
+    top_net = _path_returns(path, frames)
+    fpath = portfolio_path(frames, FOCUSED_N)
+    foc_net = _path_returns(fpath, frames)
     top_simple = qret[5]
     spy = bench_fwd.reindex(qret.index)
 
@@ -323,6 +364,7 @@ def evaluate(oos: pd.DataFrame, bench_fwd: pd.Series, others: dict[str, pd.Serie
     n = len(ens_ic.dropna())
     t_stat = float(ens_ic.mean() / ens_ic.std() * math.sqrt(n)) if n > 2 and ens_ic.std() > 0 else 0.0
     excess = (top_net - ew).dropna()
+    f_ex = (foc_net - ew).dropna()
     ex_t = float(excess.mean() / excess.std() * math.sqrt(len(excess))) if len(excess) > 2 and excess.std() > 0 else 0.0
     calib = []
     for q in range(1, 6):
@@ -333,7 +375,7 @@ def evaluate(oos: pd.DataFrame, bench_fwd: pd.Series, others: dict[str, pd.Serie
                 "moderate" if t_stat >= 2 else
                 "weak" if t_stat >= 1 else "none")
     curve = pd.DataFrame({"top_net": (1 + top_net).cumprod(), "universe": (1 + ew).cumprod(),
-                          "spy": (1 + spy.fillna(0)).cumprod()}).dropna(how="all")
+                          "spy": (1 + spy.fillna(0)).cumprod(), "focused": (1 + foc_net).cumprod()}).dropna(how="all")
     roll = ens_ic.rolling(12, min_periods=6).mean()
     benches = []
     for name, fwd_b in (others or {}).items():
@@ -350,10 +392,14 @@ def evaluate(oos: pd.DataFrame, bench_fwd: pd.Series, others: dict[str, pd.Serie
         "quintiles": [{"q": int(q), "ann": float((1 + qret[q].mean()) ** (252 / HORIZON) - 1)} for q in qret.columns],
         "long_short_ann": float((1 + (qret[5] - qret[1]).mean()) ** (252 / HORIZON) - 1),
         "top_net": stats(top_net), "top_gross_unbuffered": stats(top_simple), "universe": stats(ew), "spy": stats(spy),
-        "excess_t": ex_t, "avg_turnover": float(np.mean(cost) / (2 * COST_BPS / 1e4)) if cost else None,
+        "focused": stats(foc_net) | {"excess_t": float(f_ex.mean() / f_ex.std() * math.sqrt(len(f_ex))) if len(f_ex) > 2 and f_ex.std() > 0 else 0.0,
+                                     "avg_turnover": float(np.mean([r["turnover"] for r in fpath[1:]])) if len(fpath) > 1 else None,
+                                     "names": FOCUSED_N},
+        "rebalance": "last trading day of each month",
+        "excess_t": ex_t, "avg_turnover": float(np.mean([r["turnover"] for r in path[1:]])) if len(path) > 1 else None,
         "calibration": calib,
-        "curve": [[str(pd.Timestamp(d).date()), round(float(a), 4), round(float(b), 4), round(float(c), 4)]
-                  for d, a, b, c in zip(curve.index, curve["top_net"], curve["universe"], curve["spy"])],
+        "curve": [[str(pd.Timestamp(d).date()), round(float(a), 4), round(float(b), 4), round(float(c), 4), round(float(f), 4)]
+                  for d, a, b, c, f in zip(curve.index, curve["top_net"], curve["universe"], curve["spy"], curve["focused"])],
         "benchmarks": benches,
         "rolling_ic": [[str(pd.Timestamp(d).date()), round(float(v), 4)] for d, v in roll.dropna().items()],
         "ic_series": [[str(pd.Timestamp(d).date()), round(float(v), 4)] for d, v in ens_ic.dropna().items()],
@@ -363,129 +409,11 @@ def evaluate(oos: pd.DataFrame, bench_fwd: pd.Series, others: dict[str, pd.Serie
     }
 
 
-# ---------------------------------------------------------------- trade-plan probabilities
-def first_touches(oos: pd.DataFrame, close: pd.DataFrame, high: pd.DataFrame, low: pd.DataFrame,
-                  sig_d: pd.DataFrame, H: int = HORIZON):
-    """For every out-of-sample (date, stock): the first session (1..H) on which the high reaches each target
-    and the low reaches each stop, both measured in units of the stock's own volatility over H sessions
-    (z = log move / (daily vol x sqrt(H))). H+1 means it never got there. Bought at that day's close."""
-    C, Hh, Ll, S = close.values, high.values, low.values, sig_d.values
-    col = {c: i for i, c in enumerate(close.columns)}
-    pos_of = pd.Series(np.arange(len(close.index)), index=close.index)
-    zt, zs = np.array(Z_TARGET), np.array(Z_STOP)
-    n = len(oos)
-    ft = np.full((n, len(zt)), H + 1, dtype=np.int16)
-    fs = np.full((n, len(zs)), H + 1, dtype=np.int16)
-    valid = np.zeros(n, dtype=bool)
-    rows = oos.reset_index(drop=True)
-    for d, g in rows.groupby("date"):
-        i = int(pos_of[d])
-        if i + H >= len(C):
-            continue
-        idx = g.index.values
-        j = np.array([col.get(s_, -1) for s_ in g["symbol"]])
-        ok = j >= 0
-        idx, j = idx[ok], j[ok]
-        p0, sd = C[i, j], S[i, j] * math.sqrt(H)
-        good = np.isfinite(p0) & np.isfinite(sd) & (sd > 0) & (p0 > 0)
-        idx, j, p0, sd = idx[good], j[good], p0[good], sd[good]
-        if not len(j):
-            continue
-        with np.errstate(invalid="ignore", divide="ignore"):
-            up = np.log(Hh[i + 1:i + H + 1, j] / p0) / sd
-            dn = np.log(Ll[i + 1:i + H + 1, j] / p0) / sd
-        up = np.fmax.accumulate(np.nan_to_num(up, nan=-9.0), axis=0)
-        dn = np.fmin.accumulate(np.nan_to_num(dn, nan=9.0), axis=0)
-        for k, z in enumerate(zt):
-            hit = up >= z
-            ft[idx, k] = np.where(hit.any(0), hit.argmax(0) + 1, H + 1)
-        for k, z in enumerate(zs):
-            hit = dn <= -z
-            fs[idx, k] = np.where(hit.any(0), hit.argmax(0) + 1, H + 1)
-        valid[idx] = True
-    return ft, fs, valid
-
-
 def _vol_state(v: float) -> int:
     for i, (lo, hi, _) in enumerate(VOL_STATES):
         if lo <= v < hi:
             return i
     return 1
-
-
-def barrier_tables(ft, fs, q, vs, H: int = HORIZON) -> dict:
-    """Historical frequency of 'target before stop' and 'stop before target' for every grid cell,
-    by model quintile (index 0 = all quintiles) and market-volatility state."""
-    KT, KS = ft.shape[1], fs.shape[1]
-    tgt = np.zeros((6, 3, KT, KS)); stp = np.zeros((6, 3, KT, KS))
-    code = q.astype(int) * 3 + vs.astype(int)
-    n_q = np.bincount(code, minlength=18).reshape(6, 3).astype(float)
-    n_all = np.bincount(vs.astype(int), minlength=3).astype(float)
-    n_q[0] = n_all
-    for a in range(KT):
-        for b in range(KS):
-            tf = (ft[:, a] <= H) & (ft[:, a] < fs[:, b])          # same-day touches count as a stop (conservative)
-            sf = (fs[:, b] <= H) & (fs[:, b] <= ft[:, a])
-            for arr, out in ((tf, tgt), (sf, stp)):
-                cnt = np.bincount(code, weights=arr, minlength=18).reshape(6, 3)
-                cnt[0] = np.bincount(vs.astype(int), weights=arr, minlength=3)
-                out[:, :, a, b] = cnt / np.maximum(n_q, 1)
-    return {"target": tgt, "stop": stp, "n": n_q}
-
-
-def barrier_prob(tables: dict, kind: str, quintile: int, vol_state: int, z_target: float, z_stop: float,
-                 prior: float = 300.0) -> float:
-    """Bilinear interpolation on the grid, shrunk toward the all-quintile cell when the cell is thin."""
-    def lookup(t):
-        rows = [np.interp(z_stop, Z_STOP, t[k]) for k in range(len(Z_TARGET))]
-        return float(np.interp(z_target, Z_TARGET, rows))
-    tab, n = tables[kind], tables["n"]
-    p_all = lookup(tab[0, vol_state])
-    if not quintile:
-        return p_all
-    nq = float(n[quintile, vol_state])
-    return (nq * lookup(tab[quintile, vol_state]) + prior * p_all) / (nq + prior)
-
-
-def barrier_model(oos: pd.DataFrame, close, high, low, sig_d, state: pd.DataFrame, log=print) -> dict | None:
-    ft, fs, valid = first_touches(oos, close, high, low, sig_d)
-    if valid.sum() < 1000:
-        log(f"trade-plan probabilities skipped: only {int(valid.sum())} historical setups")
-        return None
-    o = oos.reset_index(drop=True)
-    q = o.groupby("date")["p_ens"].transform(lambda s: pd.qcut(s.rank(method="first"), 5, labels=False) + 1).values
-    vol20 = state["vol20"].reindex(o["date"]).fillna(0.16).values
-    vs = np.array([_vol_state(v) for v in vol20])
-    dates = np.array(sorted(o.loc[valid, "date"].unique()))
-    # calibration: build the tables on the first 70% of dates, check them on the last 30%
-    cut = dates[int(len(dates) * 0.7)]
-    tr, te = valid & (o["date"] < cut).values, valid & (o["date"] >= cut).values
-    t_tr = barrier_tables(ft[tr], fs[tr], q[tr], vs[tr])
-    preds, base, act = [], [], []
-    base_rate = barrier_tables(ft[tr], fs[tr], np.zeros(tr.sum(), int), np.ones(tr.sum(), int))["target"][0, 1]
-    for a in range(len(Z_TARGET)):
-        for b in range(len(Z_STOP)):
-            tf = ((ft[te, a] <= HORIZON) & (ft[te, a] < fs[te, b])).astype(float)
-            pq = t_tr["target"][q[te], vs[te], a, b]
-            pa = t_tr["target"][0, vs[te], a, b]
-            nq = t_tr["n"][q[te], vs[te]]
-            preds.append((nq * pq + 300 * pa) / (nq + 300)); base.append(np.full(len(tf), base_rate[a, b])); act.append(tf)
-    P, B, A = np.concatenate(preds), np.concatenate(base), np.concatenate(act)
-    bins = []
-    for lo in np.arange(0, 1, 0.1):
-        m = (P >= lo) & (P < lo + 0.1)
-        if m.sum() >= 200:
-            bins.append({"predicted": round(float(P[m].mean()), 3), "actual": round(float(A[m].mean()), 3), "n": int(m.sum())})
-    calib = {"brier": float(np.mean((P - A) ** 2)), "brier_base": float(np.mean((B - A) ** 2)),
-             "test_from": str(pd.Timestamp(cut).date()), "bins": bins,
-             "mean_abs_gap": float(np.average([abs(b["predicted"] - b["actual"]) for b in bins],
-                                              weights=[b["n"] for b in bins])) if bins else None}
-    tables = barrier_tables(ft[valid], fs[valid], q[valid], vs[valid])
-    log(f"trade-plan probabilities: {int(valid.sum()):,} historical setups ({pd.Timestamp(dates[0]).date()} to "
-        f"{pd.Timestamp(dates[-1]).date()}); calibration on {calib['test_from']}+: mean gap "
-        f"{(calib['mean_abs_gap'] or 0):.1%}, Brier {calib['brier']:.4f} vs {calib['brier_base']:.4f} without the model")
-    return {"tables": tables, "setups": int(valid.sum()), "first": str(pd.Timestamp(dates[0]).date()),
-            "last": str(pd.Timestamp(dates[-1]).date()), "calibration": calib}
 
 
 # ---------------------------------------------------------------- themes (correlation clusters)
@@ -515,6 +443,51 @@ def theme_clusters(close: pd.DataFrame, beta: pd.DataFrame, bench: str = "SPY", 
             sub = corr[np.ix_(ii, ii)]
             avg[int(c)] = float((sub.sum() - len(ii)) / (len(ii) * (len(ii) - 1)))
     return labels, avg
+
+
+def live_strategy(oos: pd.DataFrame, rb_rows: pd.DataFrame, last_rb, latest, close: pd.DataFrame, log=print) -> dict:
+    """Runs the strategy rule through every out-of-sample month and on to the latest month-end, so today's
+    holdings are exactly what the backtested strategy would hold. Returns holdings, this month's trades and dates."""
+    frames = list(oos.groupby("date"))
+    if last_rb not in {d for d, _ in frames}:
+        frames.append((last_rb, rb_rows))
+    px = lambda sym, d: float(close.at[d, sym]) if sym in close.columns and pd.notna(close.at[d, sym]) else None
+    # next rebalance: the last business day of the month after the latest completed month-end
+    nxt = (pd.Timestamp(last_rb) + pd.offsets.MonthBegin(1)) + pd.offsets.BMonthEnd(0)
+    bench = "SPY" if "SPY" in close.columns else None
+    out = {"last_rebalance": str(pd.Timestamp(last_rb).date()), "next_rebalance": str(nxt.date()),
+           "as_of": str(pd.Timestamp(latest).date()), "modes": {},
+           "spy_rebalance_price": px(bench, last_rb) if bench else None, "spy_as_of_price": px(bench, latest) if bench else None}
+    for key, n_hold in (("full", None), ("focused", FOCUSED_N)):
+        path = portfolio_path(frames, n_hold)
+        cur = path[-1]
+        prev = path[-2] if len(path) > 1 else None
+        n = cur["n"]
+        holds = []
+        for s_ in sorted(cur["members"], key=lambda x: cur["rank"][x]):
+            since = cur["since"].get(s_, last_rb)
+            holds.append({"symbol": s_, "rank": cur["rank"][s_], "since": str(pd.Timestamp(since).date()),
+                          "entry_price": px(s_, since), "rebalance_price": px(s_, last_rb),
+                          "months": int(sum(1 for r in path if s_ in r["members"] and r["date"] >= since)),
+                          "weight": 1 / len(cur["members"])})
+        sells = []
+        for s_ in cur["sells"]:
+            since = prev["since"].get(s_) if prev else None
+            e, x = (px(s_, since) if since is not None else None), px(s_, last_rb)
+            r = cur["rank"].get(s_)
+            sells.append({"symbol": s_, "rank": r, "since": str(pd.Timestamp(since).date()) if since is not None else None,
+                          "return": (x / e - 1) if e and x else None,
+                          "reason": (f"Fell to rank {r} of {n}, below the top {cur['keep_cut']}" if r else "No longer in the ranked universe")})
+        buys = [{"symbol": s_, "rank": cur["rank"][s_], "reason": f"Rank {cur['rank'][s_]} of {n}, inside the top {cur['target']}"}
+                for s_ in cur["buys"]]
+        out["modes"][key] = {
+            "names": len(cur["members"]), "universe": n, "enter_top": cur["target"], "keep_top": cur["keep_cut"],
+            "holdings": holds, "buys": buys if prev else [], "sells": sells,
+            "first_month": prev is None, "turnover": cur["turnover"] if prev else None,
+        }
+        log(f"strategy {key:<8} {len(cur['members'])} holdings at the {pd.Timestamp(last_rb).date()} rebalance: "
+            f"{len(cur['buys']) if prev else 0} buys, {len(cur['sells'])} sells; next rebalance {nxt.date()}")
+    return out
 
 
 def regime(spy: pd.Series, umd: pd.Series | None = None) -> dict:
@@ -557,11 +530,12 @@ def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, 
         log("walk-forward produced no out-of-sample predictions")
         return None
     spy_c = close[bench]
-    bench_fwd = (spy_c.shift(-HORIZON) / spy_c - 1)
+    rbs = data.attrs.get("rebalance_dates") or []
+    bench_fwd = period_returns(spy_c, rbs)
     others = {}
     for name, ser in (bench_closes or {}).items():
         sc = ser.reindex(close.index).ffill(limit=5)
-        others[name] = sc.shift(-HORIZON) / sc - 1
+        others[name] = period_returns(sc, rbs)
     ev = evaluate(oos, bench_fwd, others)
     for b in ev["benchmarks"]:
         log(f"benchmark {b['name']:<24} CAGR {b['stats'].get('cagr', 0):+.1%}  Sharpe {b['stats'].get('sharpe') or 0:.2f}  "
@@ -577,13 +551,19 @@ def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, 
     # ---- final model on all labelled dates, predict newest cross-section
     dates = sorted(data["date"].unique())
     latest = dates[-1]
-    train = data[(data["date"] < dates[-2]) & data["fwd"].notna()]
+    last_rb = rbs[-1] if rbs else latest
+    # same purge as the walk-forward: the month just before the one being predicted is left out
+    cut = rbs[-2] if len(rbs) >= 2 else last_rb
+    train = data[(data["date"] < cut) & data["fwd"].notna()]
     test = data[data["date"] == latest].copy()
+    rb_rows = data[data["date"] == last_rb].copy()
     cols = MODEL_COLS
     mdls = _models()
     for name, mdl in mdls.items():
         mdl.fit(train[cols].values, train["target"].values)
         test[f"p_{name}"] = mdl.predict(test[cols].values)
+        rb_rows[f"p_{name}"] = mdl.predict(rb_rows[cols].values)
+    rb_rows["p_ens"] = sum(rb_rows[f"p_{k}"].rank(pct=True) for k in mdls) / len(mdls)
     test["ml_pct"] = (test["p_ridge"].rank(pct=True) + test["p_gbm"].rank(pct=True)) / 2
     test["ml_pct"] = test["ml_pct"].rank(pct=True)
     q = np.clip(np.ceil(test["ml_pct"] * 5), 1, 5).astype(int)
@@ -620,14 +600,8 @@ def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, 
             + ("  -> MOMENTUM STRESS: crowded winners are falling" if reg["momentum_stress"] else ""))
     ann_vol = (-feats["vol_63"]).iloc[-1]
 
-    # ---- trade-plan probabilities and themes
-    high, low = high_low(prices, close)
+    # ---- themes (stocks that move together)
     sig_d = close.pct_change(fill_method=None).rolling(63, min_periods=40).std()
-    barrier = None
-    try:
-        barrier = barrier_model(oos, close, high, low, sig_d, state, log)
-    except Exception as exc:
-        log(f"trade-plan probabilities skipped: {type(exc).__name__}: {exc}")
     clusters, cl_corr = {}, {}
     try:
         clusters, cl_corr = theme_clusters(close, beta, bench)
@@ -646,9 +620,11 @@ def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, 
         "sig_d": sig_d.iloc[-1].drop(bench, errors="ignore"),
     })
     snap["theme"] = snap.index.map(lambda s_: clusters.get(s_))
+    strategy = live_strategy(oos, rb_rows, last_rb, latest, close, log)
     return {
         "scores": test.set_index("symbol")[["ml_pct", "exp_excess", "hit_prob", "quintile", "drivers"]],
-        "beta": beta.iloc[-1], "vol": ann_vol, "snapshot": snap, "theme_corr": cl_corr, "barrier": barrier,
+        "beta": beta.iloc[-1], "vol": ann_vol, "snapshot": snap, "theme_corr": cl_corr,
+        "strategy": strategy,
         "report": {
             "models": ["Ridge regression (alpha=5)", "Histogram gradient boosting (250 trees, 15 leaves, min leaf 150)"],
             "ensemble": "average of cross-sectional ranks",
@@ -657,11 +633,6 @@ def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, 
             "horizon_days": HORIZON, "retrain_every_months": RETRAIN_EVERY, "min_train_months": MIN_TRAIN_DATES,
             "cost_bps": COST_BPS, "samples": int(len(data)), "prediction_date": str(pd.Timestamp(latest).date()),
             "validation": ev, "importance": imp, "regime": reg,
-            "probability": ({k: v for k, v in barrier.items() if k != "tables"} | {
-                "method": f"Historical frequency, over {barrier['setups']:,} out-of-sample setups, that a stock's daily high reached "
-                          f"the target before its low reached the stop within {HORIZON} sessions, by model quintile and market "
-                          "volatility. Distances are measured in each stock's own volatility; same-day touches count as stopped out."})
-                           if barrier else None,
             "caveats": [
                 "Universe is today's index members, so delisted and dropped stocks are missing (survivorship bias makes backtests look better than reality).",
                 "Prices are Yahoo adjusted closes, not a point-in-time database.",
