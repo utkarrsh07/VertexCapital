@@ -12,10 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vertex_screener as vs  # noqa: E402
 
 
-def fake_prices(seed: int, n: int = 1260, drift: float = 0.0004) -> pd.DataFrame:
+def fake_prices(seed: int, n: int = 1260, drift: float = 0.0004, end: str = "2026-11-04") -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     close = 100 * np.exp(np.cumsum(rng.normal(drift, 0.015, n)))
-    idx = pd.bdate_range(end="2026-11-04", periods=n)
+    idx = pd.bdate_range(end=end, periods=n)
     high = close * (1 + rng.uniform(0.002, 0.02, n))
     low = close * (1 - rng.uniform(0.002, 0.02, n))
     return pd.DataFrame({"Open": close * (1 + rng.normal(0, 0.004, n)), "High": high, "Low": low,
@@ -276,6 +276,11 @@ def test_version_weights_add_up_and_respect_caps():
     assert vv.build_variant("buffett", frames) is None              # no SEC data -> version skipped, nothing breaks
 
 
+# data that ends part-way through the current month, so today's scores and the last month-end differ
+# (the case a real mid-month scan hits)
+MID_MONTH = str((pd.Timestamp.today().normalize() - pd.offsets.BDay(1)).date())
+
+
 def test_scan_with_sec_data_builds_every_version(tmp_path, monkeypatch):
     import vertex_sec as sec
     from sec_fake import make_fetch
@@ -283,7 +288,7 @@ def test_scan_with_sec_data_builds_every_version(tmp_path, monkeypatch):
     monkeypatch.setattr(vs, "load_universe", lambda root, limit=None: uni)
     syms = uni["symbol"].tolist() + ["SPY"]
     monkeypatch.setattr(vs, "download_prices",
-                        lambda s: {x: fake_prices(i, n=4000, drift=0.0002 + 0.00002 * (i % 20)) for i, x in enumerate(syms)})
+                        lambda s: {x: fake_prices(i, n=4000, drift=0.0002 + 0.00002 * (i % 20), end=MID_MONTH) for i, x in enumerate(syms)})
     rng = np.random.default_rng(7)
     monkeypatch.setattr(vs, "fetch_fundamentals", lambda s, p, w: {x: {
         "trailing_pe": rng.uniform(8, 40), "forward_pe": rng.uniform(8, 30), "peg": rng.uniform(0.6, 3),
@@ -296,6 +301,7 @@ def test_scan_with_sec_data_builds_every_version(tmp_path, monkeypatch):
     rep = json.loads((tmp_path / "data" / "vertex" / "screener.json").read_text())
     st = rep["strategy"]
     assert set(st["versions"]) == {"full", "focused", "size", "core", "nocrowd", "buffett"}
+    assert st["as_of"] != st["last_rebalance"]                 # really a mid-month scan
     b = st["modes"]["buffett"]
     assert 0 < b["names"] <= 30 and abs(sum(h["weight"] for h in b["holdings"]) - 1) < 1e-6
     assert all(not h["symbol"].endswith(".TO") for h in b["holdings"])
