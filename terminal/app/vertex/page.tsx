@@ -1173,6 +1173,16 @@ const daysBetween = (a: string, b: Date) => Math.round((new Date(a + "T21:00:00"
 /** Two growth curves on one shared log scale (so the gap between them is honest). */
 function DualLine({ a, b, from, to }: { a: number[]; b: number[]; from?: string | null; to?: string | null }) {
   const [ref, { w }] = useSize<HTMLDivElement>();
+  const [k, setK] = useState(() => (reducedMotion() ? 1 : 0));
+  const ready = w >= 60;
+  useEffect(() => {
+    if (!ready || reducedMotion()) { setK(1); return; }
+    const t0 = performance.now(), dur = 1500;
+    let raf = 0;
+    const step = (t: number) => { const x = Math.max(0, Math.min(1, (t - t0) / dur)); setK(1 - Math.pow(1 - x, 3)); if (x < 1) raf = requestAnimationFrame(step); };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [ready]);
   const h = 150, T = 10, B = 18;
   const all = [...a, ...b].filter((x) => x > 0).map(Math.log);
   if (!all.length || w < 60) return <div ref={ref} style={{ height: h }} />;
@@ -1186,11 +1196,7 @@ function DualLine({ a, b, from, to }: { a: number[]; b: number[]; from?: string 
       <svg width={w} height={h}>
         <defs>
           <linearGradient id="vx-dual-f" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor="#f5b54a" stopOpacity="0.22" /><stop offset="1" stopColor="#f5b54a" stopOpacity="0" /></linearGradient>
-          <clipPath id="vx-dual-clip">
-            <rect x={0} y={0} height={h} width={reducedMotion() ? w : 0}>
-              {!reducedMotion() && <animate attributeName="width" from="0" to={String(w)} dur="1.6s" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines="0.2 0.8 0.2 1" />}
-            </rect>
-          </clipPath>
+          <clipPath id="vx-dual-clip"><rect x={0} y={0} height={h} width={Math.max(0, k * w)} /></clipPath>
         </defs>
         <line x1={0} x2={w} y1={Y(1)} y2={Y(1)} className="vx-grid" />
         <g clipPath="url(#vx-dual-clip)">
