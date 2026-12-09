@@ -1284,6 +1284,20 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
     return { h, s: bySym.get(h.symbol), lp, mtd: lp && h.rebalance_price ? lp / h.rebalance_price - 1 : null,
       sb: lp && h.entry_price ? lp / h.entry_price - 1 : null, today: rankToday.get(h.symbol) ?? null };
   });
+  const sbVals = rows.map((r) => r.sb).filter((x): x is number => x != null);
+  const sbAvg = sbVals.length ? sbVals.reduce((a, b) => a + b, 0) / sbVals.length : null;
+  const sbUp = sbVals.filter((x) => x > 5e-4).length, sbDown = sbVals.filter((x) => x < -5e-4).length;
+  // recent results of the tested rule, from the backtest curve (each point = growth through the following month-end)
+  const recent = (() => {
+    const c = v.curve;
+    if (c.length < 13) return null;
+    const ser = (ix: number) => c.map((r) => (r[ix] ?? r[1]) as number);
+    const S = ser(curveIx), U = ser(2), P = ser(3);
+    const n = c.length - 1;
+    const ret = (a: number[], k: number) => a[n] / a[n - k] - 1;
+    const end = new Date(st.last_rebalance + "T12:00:00");
+    return { end, rows: [1, 3, 6, 12].map((k) => ({ k, s: ret(S, k), u: ret(U, k), p: ret(P, k) })) };
+  })();
   const mtdVals = rows.map((r) => r.mtd).filter((x): x is number => x != null);
   const mtd = mtdVals.length ? mtdVals.reduce((a, b) => a + b, 0) / mtdVals.length : null;
   const spyNow = spyLive ?? st.spy_as_of_price;
@@ -1364,10 +1378,45 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
         </div>
       </section>
 
+      {recent && (
+        <section className="vx-card vx-st-recent">
+          <div className="vx-st-rh">
+            <h3>Recent results</h3>
+            <span className="vx-muted sm">the tested rule after costs, to {recent.end.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}, plus this month so far</span>
+          </div>
+          <table className="vx-mtab vx-st-rtab">
+            <thead><tr><th /><th className="r">Last month</th><th className="r">3 months</th><th className="r">6 months</th><th className="r">12 months</th><th className="r">This month so far</th></tr></thead>
+            <tbody>
+              {([["Strategy, " + (mode === "full" ? "full" : "focused"), "s", mtd], ["Same stocks, equal weight", "u", null], ["S&P 500", "p", spyMtd]] as [string, "s" | "u" | "p", number | null][]).map(([label, key, now], i) => (
+                <tr key={key} className={cls(i === 0 && "hero")}>
+                  <td>{label}</td>
+                  {recent.rows.map((r) => {
+                    const x = r[key], beat = key === "s" ? (r.s > r.p ? "beat" : "lag") : "";
+                    return <td key={r.k} className={cls("r", x > 5e-4 ? "up" : x < -5e-4 ? "dn" : "", beat)}>{pct(x, 1)}</td>;
+                  })}
+                  <td className={cls("r", now == null ? "vx-muted" : now > 5e-4 ? "up" : now < -5e-4 ? "dn" : "")}>{now == null ? "—" : pct(now, 1)}</td>
+                </tr>
+              ))}
+              <tr className="vx-st-diff">
+                <td>Strategy vs S&amp;P 500</td>
+                {recent.rows.map((r) => { const d = r.s - r.p; return <td key={r.k} className={cls("r", d >= 0 ? "up" : "dn")}>{d >= 0 ? "+" : ""}{(d * 100).toFixed(1)} pts</td>; })}
+                <td className={cls("r", mtd != null && spyMtd != null ? (mtd - spyMtd >= 0 ? "up" : "dn") : "vx-muted")}>{mtd != null && spyMtd != null ? `${mtd - spyMtd >= 0 ? "+" : ""}${((mtd - spyMtd) * 100).toFixed(1)} pts` : "—"}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+      )}
+
       <div className="vx-st-grid">
         <section className="vx-card vx-st-hold">
           <div className="vx-chead">
             <h3>Holdings <span className="vx-muted sm">{m.names} stocks, {pct(1 / m.names, 1, false)} each</span></h3>
+            {sbAvg != null && (
+              <div className="vx-st-sum">
+                <span>Average since bought <b className={sbAvg > 5e-4 ? "up" : sbAvg < -5e-4 ? "dn" : ""}>{pct(sbAvg, 1)}</b></span>
+                <span><b className="up">{sbUp}</b> up</span><span><b className="dn">{sbDown}</b> down</span>
+              </div>
+            )}
             <div className="vx-rt-key"><span><i className="k-buy" />Buy line: top {m.enter_top}</span><span><i className="k-keep" />Hold zone</span><span><i className="k-line" />Sell line: top {m.keep_top}</span></div>
           </div>
           <div className="vx-st-tw">
