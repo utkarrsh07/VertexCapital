@@ -1308,12 +1308,12 @@ function StockDrawer({ s, h, rankToday, n, onClose, onOpen, px, chg }: {
 function StrategyView({ report, px, chg, spyLive, onOpen }: {
   report: Report | null; px: (s: Stock) => number; chg: (s: Stock) => number | null; spyLive: number | null; onOpen: (s: string) => void;
 }) {
-  const [mode, setMode] = useState<"full" | "focused">(() => {
-    try { return (localStorage.getItem("vx-strat-mode") as "full" | "focused") || "focused"; } catch { return "focused"; }
+  const [modeRaw, setMode] = useState<string>(() => {
+    try { return localStorage.getItem("vx-strat-mode") || "focused"; } catch { return "focused"; }
   });
   const [open, setOpen] = useState<string | null>(null);
   const [mk, setMk] = useState<Record<string, [number, number | null]>>({});
-  useEffect(() => { try { localStorage.setItem("vx-strat-mode", mode); } catch {} }, [mode]);
+  useEffect(() => { try { localStorage.setItem("vx-strat-mode", modeRaw); } catch {} }, [modeRaw]);
   useEffect(() => {
     let dead = false;
     const load = () => fetch("/api/vertex/market", { cache: "no-store" }).then((r) => r.json()).then((j) => { if (!dead && j?.quotes) setMk(j.quotes); }).catch(() => {});
@@ -1344,22 +1344,35 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
       </main>
     );
   }
+  const mode = st.modes[modeRaw] ? modeRaw : (st.modes.focused ? "focused" : Object.keys(st.modes)[0]);
   const m = st.modes[mode];
   const v = ml.validation;
-  const perf = mode === "full" ? v.top_net : (v.focused || v.top_net);
+  const ver = st.versions?.[mode];
+  const order = ["focused", "full", "size", "core", "nocrowd", "buffett"].filter((k) => st.modes[k]);
+  const perf = ver?.stats ?? (mode === "full" ? v.top_net : (v.focused || v.top_net));
   const curveIx = mode === "full" ? 1 : 4;
-  const curve = v.curve.map((c) => (c[curveIx] ?? c[1]) as number);
-  const uniCurve = v.curve.map((c) => c[2]);
+  const curve = ver ? ver.curve.map((c) => c[1]) : v.curve.map((c) => (c[curveIx] ?? c[1]) as number);
+  const uniCurve = ver ? ver.curve.map((c) => c[2]) : v.curve.map((c) => c[2]);
+  const tFirst = ver?.first ?? v.first_oos, tLast = ver?.last ?? v.last_oos;
+  const wavg = (xs: { w: number; x: number | null }[]) => {
+    const ok = xs.filter((r) => r.x != null) as { w: number; x: number }[];
+    const W = ok.reduce((a, r) => a + r.w, 0);
+    return ok.length && W > 0 ? ok.reduce((a, r) => a + r.w * r.x, 0) / W : null;
+  };
   const rows = m.holdings.map((h) => {
     const lp = livePx(h.symbol);
     return { h, s: bySym.get(h.symbol), lp, mtd: lp && h.rebalance_price ? lp / h.rebalance_price - 1 : null,
-      sb: lp && h.entry_price ? lp / h.entry_price - 1 : null, today: rankToday.get(h.symbol) ?? null };
+      sb: lp && h.entry_price ? lp / h.entry_price - 1 : null,
+      today: (h.rank_today !== undefined ? h.rank_today : rankToday.get(h.symbol)) ?? null };
   });
   const sbVals = rows.map((r) => r.sb).filter((x): x is number => x != null);
-  const sbAvg = sbVals.length ? sbVals.reduce((a, b) => a + b, 0) / sbVals.length : null;
+  const sbAvg = wavg(rows.map((r) => ({ w: r.h.weight, x: r.sb })));
   const sbUp = sbVals.filter((x) => x > 5e-4).length, sbDown = sbVals.filter((x) => x < -5e-4).length;
   // recent results of the tested rule, from the backtest curve (each point = growth through the following month-end)
-  const recent = (() => {
+  const recent = ver ? (ver.recent["12"] != null ? {
+    end: new Date(st.last_rebalance + "T12:00:00"),
+    rows: [1, 3, 6, 12].map((k) => ({ k, s: ver.recent[String(k)], u: ver.recent_universe[String(k)], p: ver.recent_spy[String(k)] })),
+  } : null) : (() => {
     const c = v.curve;
     if (c.length < 13) return null;
     const ser = (ix: number) => c.map((r) => (r[ix] ?? r[1]) as number);
@@ -1370,14 +1383,14 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
     return { end, rows: [1, 3, 6, 12].map((k) => ({ k, s: ret(S, k), u: ret(U, k), p: ret(P, k) })) };
   })();
   const mtdVals = rows.map((r) => r.mtd).filter((x): x is number => x != null);
-  const mtd = mtdVals.length ? mtdVals.reduce((a, b) => a + b, 0) / mtdVals.length : null;
+  const mtd = mtdVals.length ? wavg(rows.map((r) => ({ w: r.h.weight, x: r.mtd }))) : null;
   const spyNow = spyLive ?? st.spy_as_of_price;
   const spyMtd = spyNow && st.spy_rebalance_price ? spyNow / st.spy_rebalance_price - 1 : null;
   const now = new Date();
   const daysLeft = Math.max(0, daysBetween(st.next_rebalance, now));
   const monthLen = Math.max(1, daysBetween(st.next_rebalance, new Date(st.last_rebalance + "T21:00:00")));
   const prog = Math.min(1, Math.max(0, 1 - daysLeft / monthLen));
-  const atRisk = rows.filter((r) => r.today != null && r.today > m.keep_top);
+  const atRisk = rows.filter((r) => r.h.part !== "core" && r.today != null && m.keep_top != null && r.today > m.keep_top);
   const sectors = (() => {
     const w = new Map<string, number>(), u = new Map<string, number>();
     rows.forEach((r) => { const k = r.s?.sector || "Other"; w.set(k, (w.get(k) || 0) + r.h.weight); });
@@ -1386,9 +1399,9 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
     return [...w.entries()].sort((a, b) => b[1] - a[1]).map(([k, x]) => ({ k, w: x, u: u.get(k) || 0 }));
   })();
   const bars = [
-    { k: mode === "full" ? "VertexCapital, full" : "VertexCapital, focused", v: perf?.cagr ?? null, hero: true },
-    { k: "Same stocks, equal weight", v: v.universe?.cagr ?? null },
-    { k: "S&P 500", v: v.spy?.cagr ?? null },
+    { k: `VertexCapital, ${(ver?.name || (mode === "full" ? "Full" : "Focused")).toLowerCase()}`, v: perf?.cagr ?? null, hero: true },
+    { k: "Same stocks, equal weight", v: (ver?.universe ?? v.universe)?.cagr ?? null },
+    { k: "S&P 500", v: (ver?.spy ?? v.spy)?.cagr ?? null },
   ];
   const maxBar = Math.max(...bars.map((b) => b.v ?? 0), 0.01);
   const live = st.live;
@@ -1403,18 +1416,25 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
           <h1 className="vx-h1">Strategy</h1>
           <p className="vx-sub2">The exact rule tested on the Model tab, applied to today&apos;s market. Holdings change once a month, on the last trading day.</p>
         </div>
-        <div className="vx-seg" role="tablist" aria-label="Portfolio size">
-          {(["focused", "full"] as const).map((k) => (
-            <button key={k} role="tab" aria-selected={mode === k} className={cls(mode === k && "on")} onClick={() => setMode(k)}>
-              <b>{k === "full" ? "Full" : "Focused"}</b><span>{st.modes[k].names} stocks</span>
-            </button>
-          ))}
-        </div>
       </div>
+      <div className="vx-ver" role="tablist" aria-label="Strategy version">
+        {order.map((k) => {
+          const vv = st.versions?.[k];
+          const c = st.common && vv?.common ? vv.common.stats : vv?.stats;
+          return (
+            <button key={k} role="tab" aria-selected={mode === k} className={cls(mode === k && "on")} onClick={() => setMode(k)}>
+              <b>{vv?.name ?? (k === "full" ? "Full" : "Focused")}</b>
+              <span>{st.modes[k].names} stocks</span>
+              {c && <em><i className={c.cagr >= 0 ? "up" : "dn"}>{pct(c.cagr, 1)}</i> a year · worst {pct(c.max_dd, 0)}</em>}
+            </button>
+          );
+        })}
+      </div>
+      {st.common && <p className="vx-ver-note vx-muted sm">Returns on these cards cover {st.common.first.slice(0, 4)} to {st.common.last.slice(0, 4)} for every version, so they compare fairly (Buffett-style needs SEC filings, which start in 2009). The panel below shows the selected version over its own full test.</p>}
 
       <section className="vx-card vx-st-hero">
         <div className="vx-st-perf">
-          <div className="vx-st-k">Tested {v.first_oos?.slice(0, 4)} to {v.last_oos?.slice(0, 4)}, after costs</div>
+          <div className="vx-st-k">{ver?.name ?? "Strategy"} · tested {tFirst?.slice(0, 4)} to {tLast?.slice(0, 4)}, after costs</div>
           <div className="vx-st-big"><Odo v={(perf?.cagr ?? 0) * 100} fmt={(x) => `${x >= 0 ? "+" : ""}${x.toFixed(1)}`} /><small>% a year</small></div>
           <div className="vx-st-bars">
             {bars.map((b) => (
@@ -1428,11 +1448,11 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
           <div className="vx-st-meta">
             <span>Sharpe <b>{fx(perf?.sharpe, 2)}</b></span>
             <span>Worst drawdown <b className="dn">{pct(perf?.max_dd, 1)}</b></span>
-            <span>Turnover <b>{pct(mode === "full" ? v.avg_turnover : v.focused?.avg_turnover, 0, false)}</b> a month</span>
+            <span>Turnover <b>{pct(ver?.avg_turnover ?? (mode === "full" ? v.avg_turnover : v.focused?.avg_turnover), 0, false)}</b> a month</span>
           </div>
         </div>
         <div className="vx-st-spark">
-          <DualLine a={curve} b={uniCurve} from={v.first_oos} to={v.last_oos} />
+          <DualLine key={mode} a={curve} b={uniCurve} from={tFirst} to={tLast} />
           <div className="vx-st-leg"><span><i className="g" />Strategy ${fx(curve[curve.length - 1], 0)}</span><span><i />Same stocks, equal weight ${fx(uniCurve[uniCurve.length - 1], 0)}</span><span className="vx-muted">growth of $1, log scale</span></div>
         </div>
         <div className="vx-st-month">
@@ -1458,7 +1478,7 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
           <table className="vx-mtab vx-st-rtab">
             <thead><tr><th /><th className="r">Last month</th><th className="r">3 months</th><th className="r">6 months</th><th className="r">12 months</th><th className="r">This month so far</th></tr></thead>
             <tbody>
-              {([["Strategy, " + (mode === "full" ? "full" : "focused"), "s", mtd], ["Same stocks, equal weight", "u", null], ["S&P 500", "p", spyMtd]] as [string, "s" | "u" | "p", number | null][]).map(([label, key, now], i) => (
+              {([[ver?.name ?? (mode === "full" ? "Full" : "Focused"), "s", mtd], ["Same stocks, equal weight", "u", null], ["S&P 500", "p", spyMtd]] as [string, "s" | "u" | "p", number | null][]).map(([label, key, now], i) => (
                 <tr key={key} className={cls(i === 0 && "hero")}>
                   <td>{label}</td>
                   {recent.rows.map((r) => {
@@ -1481,24 +1501,27 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
       <div className="vx-st-grid">
         <section className="vx-card vx-st-hold">
           <div className="vx-chead">
-            <h3>Holdings <span className="vx-muted sm">{m.names} stocks, {pct(1 / m.names, 1, false)} each</span></h3>
+            <h3>Holdings <span className="vx-muted sm">{m.names} stocks, {m.weighted ? (mode === "core" ? "half in the largest companies" : "more in bigger companies") : `${pct(1 / m.names, 1, false)} each`}</span></h3>
             {sbAvg != null && (
               <div className="vx-st-sum">
                 <span>Average since bought <b className={sbAvg > 5e-4 ? "up" : sbAvg < -5e-4 ? "dn" : ""}>{pct(sbAvg, 1)}</b></span>
                 <span><b className="up">{sbUp}</b> up</span><span><b className="dn">{sbDown}</b> down</span>
               </div>
             )}
-            <div className="vx-rt-key"><span><i className="k-buy" />Buy line: top {m.enter_top}</span><span><i className="k-keep" />Hold zone</span><span><i className="k-line" />Sell line: top {m.keep_top}</span></div>
+            <div className="vx-rt-key">{mode === "buffett" && <span className="vx-muted">rank among eligible companies ·</span>}<span><i className="k-buy" />Buy line: top {m.enter_top}</span><span><i className="k-keep" />Hold zone</span><span><i className="k-line" />Sell line: top {m.keep_top}</span></div>
           </div>
           <div className="vx-st-tw">
             <table className="vx-mtab vx-st-tab">
-              <thead><tr><th>Stock</th><th>Sector</th><th>Rank today vs the rule</th><th>Held</th><th className="r">Since bought</th><th className="r">This month</th></tr></thead>
+              <thead><tr><th>Stock</th><th>Sector</th><th>Rank today vs the rule</th>{m.weighted && <th className="r">Weight</th>}<th>Held</th><th className="r">Since bought</th><th className="r">This month</th></tr></thead>
               <tbody>
                 {rows.map(({ h, s, mtd: r, sb, today }) => (
-                  <tr key={h.symbol} onClick={() => setOpen(h.symbol)} className={cls(open === h.symbol && "on", today != null && today > m.keep_top && "risk")}>
+                  <tr key={h.symbol} onClick={() => setOpen(h.symbol)} className={cls(open === h.symbol && "on", h.part !== "core" && today != null && m.keep_top != null && today > m.keep_top && "risk")}>
                     <td><span className="vx-li-s">{s && <Badge s={s} size={18} />}<b>{tick(h.symbol)}</b><small className="vx-muted">{s?.name}</small></span></td>
                     <td className="vx-muted">{s ? short(s.sector) : "—"}</td>
-                    <td><span className="vx-rt-cell"><RankTrack rank={today} n={m.universe} enter={m.enter_top} keep={m.keep_top} /><small>{today ?? "—"}</small></span></td>
+                    <td>{h.part === "core" && (m.enter_top == null || today == null || today > (m.keep_top ?? 0))
+                      ? <span className="vx-core-tag">Core · one of the 25 largest</span>
+                      : <span className="vx-rt-cell"><RankTrack rank={today} n={m.universe} enter={m.enter_top ?? 1} keep={m.keep_top ?? 1} /><small>{today ?? "—"}</small></span>}</td>
+                    {m.weighted && <td className="r">{pct(h.weight, 1, false)}</td>}
                     <td className="vx-muted">{h.months <= 1 ? "New" : `${h.months} mo`}</td>
                     <td className={cls("r", sb == null || Math.abs(sb) < 5e-4 ? "vx-muted" : sb > 0 ? "up" : "dn")} title={h.entry_price ? `Bought at ${fx(h.entry_price)} on ${dayFmt(h.since)}` : undefined}>
                       {sb == null ? "—" : <Tween v={sb * 100} fmt={(x) => Math.abs(x) < 0.05 ? "0.0%" : `${x > 0 ? "+" : ""}${x.toFixed(1)}%`} />}
@@ -1520,12 +1543,12 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
                 <ul className="vx-st-tr">
                   {m.buys.map((b) => (
                     <li key={`b${b.symbol}`} onClick={() => setOpen(b.symbol)}>
-                      <i className="up">+</i><b>{tick(b.symbol)}</b><span className="vx-muted">{nm(b.symbol)}</span><small>rank {b.rank}</small>
+                      <i className="up">+</i><b>{tick(b.symbol)}</b><span className="vx-muted">{nm(b.symbol)}</span><small>{b.rank ? `rank ${b.rank}` : "core"}</small>
                     </li>
                   ))}
                   {m.sells.map((x) => (
                     <li key={`s${x.symbol}`} onClick={() => bySym.get(x.symbol) && setOpen(x.symbol)}>
-                      <i className="dn">−</i><b>{tick(x.symbol)}</b><span className="vx-muted">{x.rank ? `fell to rank ${x.rank}` : "left the universe"}{x.since ? `, held since ${monFmt(x.since)}` : ""}</span>
+                      <i className="dn">−</i><b>{tick(x.symbol)}</b><span className="vx-muted">{x.rank ? `fell to rank ${x.rank}` : mode === "buffett" ? "no longer eligible" : mode === "core" ? "left both halves" : "left the universe"}{x.since ? `, held since ${monFmt(x.since)}` : ""}</span>
                       <small className={(x.return ?? 0) >= 0 ? "up" : "dn"}>{x.return == null ? "" : pct(x.return, 1)}</small>
                     </li>
                   ))}
@@ -1554,14 +1577,14 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
             <>
               <p className="vx-muted">
                 Recording since the {dayFmt(live.started)} rebalance. {live.completed
-                  ? `${live.completed} complete month${live.completed === 1 ? "" : "s"}: ${mode} ${pct(live.total[mode], 1)} vs S&P 500 ${pct(live.total.spy, 1)}.`
+                  ? `${live.completed} complete month${live.completed === 1 ? "" : "s"}: ${ver?.name ?? mode} ${pct(live.total[mode], 1)} vs S&P 500 ${pct(live.total.spy, 1)}.`
                   : `The first month completes on ${dayFmt(st.next_rebalance)}. This is the only result here that no backtest can flatter.`}
               </p>
               <table className="vx-mtab">
-                <thead><tr><th>Month</th><th className="r">{mode === "full" ? "Full" : "Focused"}</th><th className="r">S&amp;P 500</th><th className="r">Same stocks</th><th className="r">vs S&amp;P 500</th></tr></thead>
+                <thead><tr><th>Month</th><th className="r">{ver?.name ?? (mode === "full" ? "Full" : "Focused")}</th><th className="r">S&amp;P 500</th><th className="r">Same stocks</th><th className="r">vs S&amp;P 500</th></tr></thead>
                 <tbody>
-                  {[...live.months].reverse().map((x) => {
-                    const a = x[mode], d = a != null && x.spy != null ? a - x.spy : null;
+                  {[...live.months].reverse().filter((x) => typeof x[mode] === "number").map((x) => {
+                    const raw = x[mode], a = typeof raw === "number" ? raw : null, d = a != null && x.spy != null ? a - x.spy : null;
                     return (
                       <tr key={x.from}>
                         <td>{dayFmt(x.from)} to {dayFmt(x.to)}{!x.complete && <small className="vx-muted"> · so far</small>}</td>
@@ -1578,20 +1601,41 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
           )}
         </section>
         <section className="vx-card vx-pad vx-st-rule">
-          <h3>The rule</h3>
+          <h3>The rule <span className="vx-muted sm">{ver?.name ?? ""}</span></h3>
           <ol>
-            <li><b>Rank</b><span>On the last trading day of the month, the model ranks all {m.universe} stocks on 20 price and volume signals.</span></li>
-            <li><b>Buy</b><span>{mode === "full" ? `The top 20% (${m.enter_top} stocks)` : `The top ${m.enter_top}`}, in equal amounts.</span></li>
-            <li><b>Hold</b><span>A holding stays while it ranks in the top {m.keep_top}, so small rank changes don&apos;t cause trades.</span></li>
-            <li><b>Replace</b><span>Anything below the sell line is sold and replaced with the best-ranked stock not held. Costs of 10 bps a trade are charged in the test.</span></li>
+            {ruleSteps(mode, m).map(([t, d]) => <li key={t}><b>{t}</b><span>{d}</span></li>)}
           </ol>
-          <p className="vx-muted sm">Ranked by the machine-learning model alone, the part that is tested. Scores, fundamentals and risk warnings elsewhere in the app are context, not part of this rule. The test uses today&apos;s index members, which flatters it (survivorship bias); compare with &quot;same stocks, equal weight&quot;, which has the same bias.</p>
+          <p className="vx-muted sm">{mode === "buffett" ? "The Buffett score uses SEC filings, each used only once it was public." : "Ranked by the machine-learning model, the part that is tested."} Scores and risk warnings elsewhere in the app are context, not part of this rule. Every version&apos;s rules were fixed before it was tested. The test uses today&apos;s index members, which flatters it (survivorship bias); compare with &quot;same stocks, equal weight&quot;, which has the same bias.</p>
         </section>
       </div>
       <div className="vx-disc">Research, not advice. Past results, tested or live, do not guarantee future returns.</div>
       {openStock && <StockDrawer s={openStock} h={openHold} rankToday={rankToday.get(openStock.symbol) ?? null} n={m.universe} onClose={closeDrawer} onOpen={onOpen} px={px} chg={chg} />}
     </main>
   );
+}
+
+
+function ruleSteps(mode: string, m: StratMode): [string, string][] {
+  const rank: [string, string] = ["Rank", `On the last trading day of the month, the model ranks all ${m.universe} stocks on 20 price and volume signals.`];
+  const keep: [string, string] = ["Hold", `A holding stays while it ranks in the top ${m.keep_top}, so small rank changes don't cause trades.`];
+  const replace: [string, string] = ["Replace", "Anything below the sell line is sold and replaced with the best-ranked stock not held. 10 bps per dollar traded is charged in the test."];
+  switch (mode) {
+    case "full": return [rank, ["Buy", `The top 20% (${m.enter_top} stocks), in equal amounts.`], keep, replace];
+    case "focused": return [rank, ["Buy", `The top ${m.enter_top}, in equal amounts.`], keep, replace];
+    case "size": return [rank, ["Buy", `The top 20% (${m.enter_top} stocks), the same stocks as Full.`],
+      ["Weight", "Bigger companies get more: weights follow the square root of company value, so a $1T company gets about 3x a $100B one. No stock above 4%."], keep];
+    case "core": return [["Core", "Half the money goes into the 25 largest companies, in equal amounts, updated monthly."],
+      ["Strategy", `The other half follows Full: the model's top ${m.enter_top}, kept while in the top ${m.keep_top}.`],
+      ["Overlap", "A company in both halves gets both amounts."], replace];
+    case "nocrowd": return [rank, ["Buy", `The top 20% (${m.enter_top} stocks), but never a stock in a crowded theme: a group that moves together and is full of recent winners.`], keep,
+      ["Replace", "Holdings follow the normal sell rule; only new buys skip crowded themes."]];
+    case "buffett": return [
+      ["Filter", "Only US companies with SEC filings that are profitable and larger than the median company."],
+      ["Score", "Half the model's rank, half a Buffett score: quality (profitability, cash flow, low debt, steady earnings), value (earnings and book value against price) and low risk (low beta)."],
+      ["Buy", `The top ${m.enter_top}, kept while in the top ${m.keep_top}.`],
+      ["Weight", "Bigger companies get more (square root of company value), no stock above 8%."]];
+    default: return [rank, keep, replace];
+  }
 }
 
 /* ============================================================ page */
