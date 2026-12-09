@@ -52,7 +52,9 @@ def results_section(r: dict) -> str:
     tn, un, spy = v.get("top_net") or {}, v.get("universe") or {}, v.get("spy") or {}
     ic = v["ic"]["ens"]
     years = v["oos_months"] * ml["horizon_days"] / 252
-    rows = [("VertexCapital strategy (top quintile, net of costs)", tn), ("Equal-weight universe", un)]
+    rows = [("VertexCapital, full (top 20%, net of costs)", tn), ("Equal-weight universe", un)]
+    if v.get("focused"):
+        rows.insert(1, (f"VertexCapital, focused ({v['focused'].get('names', 25)} stocks, net of costs)", v["focused"]))
     for b in v.get("benchmarks", []):
         rows.append((b["name"], b["stats"]))
     if not any(n.startswith("S&P 500") for n, _ in rows):
@@ -61,7 +63,7 @@ def results_section(r: dict) -> str:
     table = "\n".join(f"| {n} | {pct(s.get('cagr'))} | {pct(s.get('vol'), sign=False)} | "
                       f"{s.get('sharpe', 0) or 0:.2f} | {pct(s.get('max_dd'))} |" for n, s in rows if s)
     edge = (tn.get("cagr") or 0) - (un.get("cagr") or 0)
-    return f"""Walk-forward, out-of-sample: **{v['first_oos']} to {v['last_oos']}** ({v['oos_months']} monthly rebalances, ~{years:.1f} years). The model never saw a month before predicting it. Generated from the scan of {r.get('price_date')}.
+    return f"""Walk-forward, out-of-sample: **{v['first_oos']} to {v['last_oos']}** ({v['oos_months']} monthly rebalances on the last trading day of each month, ~{years:.1f} years). The model never saw a month before predicting it. Generated from the scan of {r.get('price_date')}.
 
 | Metric | Value |
 |---|---|
@@ -94,7 +96,7 @@ def build(repo: str | None) -> str:
 
 {badge}![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![Next.js](https://img.shields.io/badge/Next.js-15-black) ![scikit-learn](https://img.shields.io/badge/scikit--learn-ML-orange)
 
-A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 and TSX 60 stocks every day by combining a machine-learning model of price and volume behaviour with sector-relative fundamentals, tests the model walk-forward over two decades of data it never trained on, and presents the results in a live web terminal with trade plans, a market heatmap and news.
+A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 and TSX 60 stocks every day by combining a machine-learning model of price and volume behaviour with sector-relative fundamentals, tests the model walk-forward over two decades of data it never trained on, and shows the tested strategy's live portfolio in a web terminal alongside a market heatmap and news.
 
 > Research and education project. Not investment advice; no orders are ever placed.
 {shot_md}
@@ -106,9 +108,9 @@ A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 
 - **Evidence-weighted blend**: the machine-learning share of each score is set every scan by its own out-of-sample t-statistic (25% with no edge, up to 65%).
 - **Trade levels** from volatility (ATR): entry zone, stop and target for every stock.
 - **Crash awareness**: momentum-crowding and market-stress features inside the model, plus risk rules that group stocks into themes by how they move together (catching bets that cross sectors, like chips, data-centre builders and utilities trading as one AI trade) and skip crowded themes and stretched stocks.
-- **Trade plans ("Buy Today")**: five ideas with a buy zone, stop, two targets, a 30-day hold and the historical probability of reaching each target before the stop, estimated from out-of-sample setups and checked on years the tables never saw.
+- **One tested rule, shown live**: on the last trading day of each month the strategy holds the model's top 20% (or a focused top 25) in equal weights, keeping a stock while it stays in the top 40% (top 50). The Strategy tab's holdings, trades and month-to-date return come from the same function as the backtest, and every new month's portfolio is saved on the day to build a live record that is never backfilled.
 - **Portfolio construction**: top-ranked names sized by score, volatility and company size, sector and theme caps, Ledoit-Wolf covariance, a volatility target and a market-regime filter.
-- **Web terminal** (Next.js): Top Picks with plain-language reasons and live news, Buy Today trade plans, a sector heatmap with market breadth, a strategy terminal, and a Model page that compares the strategy with the S&P 500, Nasdaq, Dow, Russell 2000, TSX and MSCI World.
+- **Web terminal** (Next.js): the Strategy tab (current holdings, this month's trades, where each holding ranks against the buy and sell lines, live record), a sector heatmap with market breadth, a charting terminal, and a Model page that compares the strategy with the S&P 500, Nasdaq, Dow, Russell 2000, TSX and MSCI World.
 
 ## Architecture
 
@@ -122,7 +124,7 @@ flowchart LR
   P --> J[(data/vertex/screener.json)]
   J --> A[Next.js API routes]
   Y -. live quotes, news .-> A
-  A --> U[Terminal UI<br/>Top Picks, Buy Today, Market,<br/>Strategy Terminal, Model]
+  A --> U[Terminal UI<br/>Strategy, Market,<br/>Strategy Terminal, Model]
 ```
 
 ## How the model works
@@ -141,11 +143,9 @@ flowchart LR
 
 **Models.** Ridge regression (linear, interpretable) and histogram gradient boosting (non-linear interactions), combined by averaging their cross-sectional ranks.
 
-**Validation.** Expanding-window walk-forward: the first 24 months train the model, which then predicts the next month, retraining every 3 months. A one-month purge gap stops training labels overlapping the test month (Lopez de Prado, 2018). Turnover is charged 10 basis points each way, and holdings use a buffer rule (keep names while they stay in the top 40%) to avoid trading on small rank changes.
+**Validation.** Expanding-window walk-forward on a fixed calendar (last trading day of each month): the first 24 months train the model, which then predicts the next month, retraining every 3 months. A one-month purge gap stops training labels overlapping the test month (Lopez de Prado, 2018). Turnover is charged 10 basis points each way, and holdings use a buffer rule (keep names while they stay in the top 40%) to avoid trading on small rank changes.
 
 **Calibration.** The out-of-sample average excess return and hit rate of each model quintile become each stock's "expected 1-month excess" and "beat the universe" figures, so expectations come from measured history rather than assumptions.
-
-**Trade-plan probabilities.** For every out-of-sample stock-month, the first day the high reached each of 7 targets and the low reached each of 5 stops (in units of the stock's own volatility over 21 sessions) is recorded. The frequency of "target first" by model quintile and market-volatility state gives a lookup table; live plans interpolate it. The tables are rebuilt on the first 70% of dates and checked on the last 30% (calibration reported in the app).
 
 ## Results
 {results_section(r)}
@@ -180,7 +180,8 @@ Tests: `python -m pytest tests/test_vertex_screener.py` (offline, synthetic data
 | `backend/vertex_ml.py` | Features, walk-forward training, evaluation, calibration, regime, benchmarks |
 | `terminal/app/vertex/page.tsx` | Terminal UI |
 | `terminal/app/api/vertex/` | API routes: report, candles, live quotes, market snapshot, news, scan |
-| `tests/` | Offline tests for the pipeline, the model, themes and trade plans |
+| `track_record/strategy_live.json` | Each month's portfolio, saved by the scan on the day it was chosen (the live record) |
+| `tests/` | Offline tests for the pipeline, the model, the monthly strategy rule and the live record |
 
 ## References
 
