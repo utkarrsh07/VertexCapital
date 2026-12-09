@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-VERSION = "20.0"
+VERSION = "22.0"
 BENCHMARK = "SPY"
 
 # key, label, weight, higher_is_better, group
@@ -47,7 +47,7 @@ FACTORS = [
     ("beta",           "Beta",              0.10, False, "quality"),
     ("momentum_6m",    "6M Momentum",       0.10, True,  "growth"),
 ]
-PRICE_YEARS = 13        # 13 years: 1y feature warm-up + 2y initial training + ~10y of walk-forward out-of-sample testing
+PRICE_YEARS = 27        # back to 1999: 3y feature warm-up + 2y initial training, then ~22y out of sample (dot-com bust, 2008, 2020, 2022)
 # Benchmarks are ETFs (dividends reinvested, like the stock data) so the comparison is like-for-like.
 BENCH_ETFS = {"SPY": "S&P 500 (SPY)", "QQQ": "Nasdaq 100 (QQQ)", "DIA": "Dow Jones (DIA)",
               "IWM": "Russell 2000 (IWM)", "XIU.TO": "TSX 60 (XIU)", "ACWI": "MSCI World (ACWI)"}
@@ -318,6 +318,71 @@ def composite_and_signals(df: pd.DataFrame, reg: dict | None, w_ml: float = W_ML
     return df
 
 
+SECTOR_SHORT = {"Information Technology": "Tech", "Communication Services": "Comm. Services",
+                "Consumer Discretionary": "Cons. Discretionary", "Consumer Staples": "Cons. Staples", "Health Care": "Health Care",
+                "Financials": "Financials", "Industrials": "Industrials", "Energy": "Energy", "Utilities": "Utilities",
+                "Real Estate": "Real Estate", "Materials": "Materials"}
+CAD_USD = 0.72          # approximate, only used to put TSX market caps on the same scale
+SIZE_REF = 20e9
+
+
+def size_reliability(mcap_usd) -> float:
+    """How far to trust a score, from company size: 1.0 for $80B+, 0.85 at $20B, 0.70 at $5B or smaller.
+    Not a return forecast (small caps have historically earned slightly MORE); bigger companies have deeper
+    liquidity, more analyst coverage and more reliable data, so when two scores are close the bigger name wins."""
+    try:
+        m = float(mcap_usd)
+    except (TypeError, ValueError):
+        return 0.8
+    if not math.isfinite(m) or m <= 0:
+        return 0.8
+    return float(np.clip(0.85 + 0.075 * math.log2(m / SIZE_REF), 0.70, 1.0))
+
+
+def add_risk_context(df: pd.DataFrame, snap: pd.DataFrame | None, theme_corr: dict | None) -> tuple[pd.DataFrame, list[dict]]:
+    """Size-adjusted score, theme (correlation cluster) crowding, and bubble-style stretch flags."""
+    df = df.copy()
+    cap = pd.to_numeric(df["market_cap"], errors="coerce")
+    df["mcap_usd"] = np.where(df["currency"] == "CAD", cap * CAD_USD, cap)
+    df["size_rel"] = df["mcap_usd"].map(size_reliability)
+    df["adj_score"] = 50 + (df["composite"] - 50) * df["size_rel"]
+    for c in ("crowd_pct", "mom12_pct", "ret_1m", "vs_200d", "ret_3y", "sig_d", "theme"):
+        df[c] = df["symbol"].map(snap[c]) if snap is not None and c in snap else np.nan
+    themes = []
+    df["theme_label"], df["theme_crowded"], df["theme_stressed"] = None, False, False
+    if snap is not None and df["theme"].notna().any():
+        for tid, g in df[df["theme"].notna()].groupby("theme"):
+            if len(g) < 3:
+                continue
+            g = g.sort_values("mcap_usd", ascending=False)
+            sec = g["sector"].mode().iloc[0]
+            label = f"{SECTOR_SHORT.get(sec, sec)}: " + ", ".join(x.replace(".TO", "") for x in g["symbol"].head(3))
+            crowded = bool(g["mom12_pct"].median() >= 0.80 and g["crowd_pct"].median() >= 0.70)
+            stressed = bool(g["ret_1m"].median() <= -0.08)
+            df.loc[g.index, "theme_label"] = label
+            df.loc[g.index, "theme_crowded"] = crowded
+            df.loc[g.index, "theme_stressed"] = stressed
+            themes.append({"id": int(tid), "label": label, "size": int(len(g)), "sectors": int(g["sector"].nunique()),
+                           "crowded": crowded, "stressed": stressed, "ret_1m": clean(g["ret_1m"].median()),
+                           "mom12_pct": clean(g["mom12_pct"].median(), 3), "avg_corr": clean((theme_corr or {}).get(int(tid)), 3),
+                           "members": [x for x in g["symbol"].head(12)]})
+    themes.sort(key=lambda t: (-(t["crowded"] + t["stressed"]), -t["size"]))
+    fpe = df["forward_pe_pct"] if "forward_pe_pct" in df else pd.Series(np.nan, index=df.index)
+    expensive = fpe.isna() | (fpe < 0.25)
+    run_up = (df["vs_200d"] >= 0.30) & (df["mom12_pct"] >= 0.90)
+    tripled = (df["ret_3y"] >= 2.0) & expensive
+    df["stretched"] = (run_up | tripled).fillna(False).astype(bool)
+
+    def why(r):
+        if not r["stretched"]:
+            return None
+        if r["vs_200d"] >= 0.30 and r["mom12_pct"] >= 0.90:
+            return f"{r['vs_200d']:.0%} above its 200-day average after a top-decile 12-month run"
+        return f"up {r['ret_3y']:.0%} in 3 years with an expensive or negative forward P/E"
+    df["stretch_why"] = df.apply(why, axis=1)
+    return df, themes
+
+
 def _project(w: np.ndarray, sectors: np.ndarray, cap: float, scap: float) -> np.ndarray:
     w = np.clip(w, 0, cap)
     for _ in range(60):
@@ -343,18 +408,29 @@ def build_portfolio(df: pd.DataFrame, prices: dict[str, pd.DataFrame], reg: dict
     cands = df[df["signal"].isin(["STRONG BUY", "BUY"])].sort_values("composite", ascending=False)
     if len(cands) < 8:
         cands = df[df["composite"].notna()].sort_values("composite", ascending=False)
-    picks, per_sec = [], {}
+    picks, per_sec, per_theme = [], {}, {}
     for _, r in cands.iterrows():
         if r["symbol"] not in prices or per_sec.get(r["sector"], 0) >= 5:
             continue
+        th = r.get("theme_label") if isinstance(r.get("theme_label"), str) else None
+        if th and per_theme.get(th, 0) >= 3:
+            continue                                   # max 3 names from one group of stocks that move together
         picks.append(r)
         per_sec[r["sector"]] = per_sec.get(r["sector"], 0) + 1
+        if th:
+            per_theme[th] = per_theme.get(th, 0) + 1
         if len(picks) >= MAX_NAMES:
             break
     p = pd.DataFrame(picks).reset_index(drop=True)
     rets = pd.DataFrame({s: prices[s]["Close"].pct_change() for s in p["symbol"]}).tail(252).fillna(0)
     vol = rets.std().values * np.sqrt(252)
     raw = (p["composite"].values / 100) / np.clip(vol, 0.08, None)
+    if "size_rel" in p:
+        raw = raw * p["size_rel"].fillna(0.8).values
+    if "stretched" in p:
+        raw = raw * np.where(p["stretched"].fillna(False).astype(bool), 0.5, 1.0)
+    if "theme_crowded" in p:
+        raw = raw * np.where(p["theme_crowded"].fillna(False).astype(bool), 0.6, 1.0)
     sec = p["sector"].values
     wk = _project(raw / raw.sum(), sec, MAX_WEIGHT * 1.25, MAX_SECTOR_WEIGHT)
     cov = LedoitWolf().fit(rets.values).covariance_ * 252
@@ -367,10 +443,127 @@ def build_portfolio(df: pd.DataFrame, prices: dict[str, pd.DataFrame], reg: dict
     ee = p["exp_excess"].fillna(0).values if "exp_excess" in p else np.zeros(len(p))
     stats = {"ex_ante_vol": pvol * exposure, "unlevered_vol": pvol, "beta": beta, "invested": float(p["weight"].sum()),
              "effective_n": float(1 / np.sum(wk ** 2)), "expected_excess_1m": float(np.sum(wk * ee)),
-             "method": f"Top {MAX_NAMES} BUY/STRONG BUY stocks by score (max 5 per sector), weighted by score / volatility, "
+             "method": f"Top {MAX_NAMES} BUY/STRONG BUY stocks by score (max 5 per sector, max 3 per theme of stocks that move together), "
+                       "weighted by score / volatility x size reliability, halved for stretched stocks and cut 40% for crowded themes, "
                        f"capped at {MAX_WEIGHT * 1.25:.0%} per name and {MAX_SECTOR_WEIGHT:.0%} per sector; total exposure scaled "
                        f"to a {VOL_TARGET:.0%} volatility target (Ledoit-Wolf covariance) and the market regime"}
     return p.sort_values("weight", ascending=False), stats
+
+
+PLAN_PICKS = 5
+RISK_PER_TRADE = 0.01      # a stop-out costs about 1% of the account at full market exposure
+MAX_POSITION = 0.10
+
+
+def trade_plans(df: pd.DataFrame, prices: dict[str, pd.DataFrame], barrier: dict | None, reg: dict | None,
+                asof: pd.Timestamp) -> dict:
+    """'What I'd buy today': the five best size-adjusted scores that pass the risk rules, each with a buy zone,
+    stop, two targets, a hold-until date and the historical probability of reaching each target first."""
+    import vertex_ml as vml
+    H = vml.HORIZON
+    hold_until = (asof + pd.offsets.BDay(H)).date()
+    reg = reg or {}
+    vol_i = vml._vol_state(float(reg.get("vol_20d") or 0.16))
+    exposure = float(reg.get("exposure", 1.0))
+    if reg.get("momentum_stress"):
+        exposure *= 0.85
+    risk = RISK_PER_TRADE * exposure
+    cands = df[df["composite"].notna() & df["signal"].isin(["STRONG BUY", "BUY"])].sort_values("adj_score", ascending=False)
+    order = df.sort_values("composite", ascending=False)["symbol"].tolist()
+    top_raw, top10 = set(order[:25]), set(order[:10])
+    picks, skipped, themes_used, per_sec = [], [], {}, {}
+
+    def skip(r, why):
+        if r["symbol"] in top_raw and len(skipped) < 10:
+            skipped.append({"symbol": r["symbol"], "name": r["name"], "score": clean(r["composite"], 1),
+                            "adj_score": clean(r["adj_score"], 1), "reason": why})
+
+    for _, r in cands.iterrows():
+        if len(picks) >= PLAN_PICKS:
+            if r["symbol"] in top10:
+                skip(r, f"Size-adjusted score {r['adj_score']:.1f} is below the five picks"
+                        + (" (smaller company)" if (r.get("size_rel") or 1) < 0.85 else ""))
+            continue
+        th = r["theme_label"] if isinstance(r.get("theme_label"), str) else None
+        if r.get("stretched"):
+            skip(r, f"Stretched: {r['stretch_why']}"); continue
+        if th and r.get("theme_crowded") and r.get("theme_stressed"):
+            skip(r, f"Crowded theme that is falling ({th}, {r['ret_1m']:+.0%} this month)" if pd.notna(r.get("ret_1m"))
+                 else f"Crowded theme that is falling ({th})"); continue
+        if th and r.get("theme_crowded"):
+            skip(r, f"Crowded theme: many recent winners moving as one bet ({th})"); continue
+        if th and th in themes_used:
+            skip(r, f"Moves with {themes_used[th]}, already picked ({th})"); continue
+        if per_sec.get(r["sector"], 0) >= 2:
+            skip(r, f"Already two picks from {r['sector']}"); continue
+        if r["symbol"] not in prices or not pd.notna(r.get("atr")) or r["atr"] <= 0:
+            continue
+        price, a = float(r["price"]), float(r["atr"])
+        sig = float(r["sig_d"]) if pd.notna(r.get("sig_d")) and r["sig_d"] > 0 else float(r["atr_pct"]) / 1.3
+        buy_hi = price
+        buy_lo = max(float(r["entry"]), price - 1.0 * a)
+        if buy_lo > price - 0.25 * a:
+            buy_lo = price - 0.5 * a
+        mid = (buy_lo + buy_hi) / 2
+        stop = mid - 2.0 * a
+        support = float(r["low_20d"]) - 0.25 * a
+        if mid - 3.0 * a < support < mid - 1.5 * a:
+            stop = support                         # just under the 20-day low when that is a sensible distance
+        R = mid - stop
+        zden = sig * math.sqrt(H)
+        t1, t2 = mid + R, mid + 2 * R
+        if math.log(t2 / mid) / zden > vml.Z_TARGET[-1]:
+            t2 = mid * math.exp(vml.Z_TARGET[-1] * zden)
+        z1, z2, zs = math.log(t1 / mid) / zden, math.log(t2 / mid) / zden, math.log(mid / stop) / zden
+        q = int(r["ml_quintile"]) if pd.notna(r.get("ml_quintile")) else 0
+        prob = {}
+        if barrier:
+            T = barrier["tables"]
+            prob = {"p_t1": vml.barrier_prob(T, "target", q, vol_i, z1, zs),
+                    "p_t2": vml.barrier_prob(T, "target", q, vol_i, z2, zs),
+                    "p_stop": vml.barrier_prob(T, "stop", q, vol_i, z1, zs),
+                    "p_t1_base": vml.barrier_prob(T, "target", 0, vol_i, z1, zs)}
+        loss = (stop - mid) / mid
+        size = min(MAX_POSITION, risk / abs(loss)) if loss < 0 else None
+        ed = r.get("earnings_ts")
+        e_date = (datetime.fromtimestamp(ed, tz=timezone.utc).date() if pd.notna(ed) and ed else None)
+        flags = []
+        if e_date and asof.date() < e_date <= hold_until:
+            flags.append(f"Earnings {e_date.strftime('%b %d').replace(' 0', ' ')} inside the window: bigger gap risk")
+        if r.get("theme_crowded"):
+            flags.append("Part of a crowded theme")
+        if (r.get("size_rel") or 1) < 0.8:
+            flags.append("Smaller company: size-adjusted score used")
+        picks.append({
+            "symbol": r["symbol"], "name": r["name"], "sector": r["sector"], "index": r["index"], "currency": r["currency"],
+            "market_cap_usd": clean(r["mcap_usd"], 0), "score": clean(r["composite"], 1), "adj_score": clean(r["adj_score"], 1),
+            "signal": r["signal"], "ml_quintile": q or None, "theme": th,
+            "price": clean(price), "buy_lo": clean(buy_lo), "buy_hi": clean(buy_hi), "buy_mid": clean(mid),
+            "stop": clean(stop), "t1": clean(t1), "t2": clean(t2),
+            "gain_t1": clean(t1 / mid - 1), "gain_t2": clean(t2 / mid - 1), "loss_stop": clean(loss),
+            "z": {"t1": round(z1, 3), "t2": round(z2, 3), "stop": round(zs, 3)},
+            **{k: clean(v, 3) for k, v in prob.items()},
+            "position_pct": clean(size, 3), "hold_days": H, "hold_until": hold_until.isoformat(),
+            "earnings_date": e_date.isoformat() if e_date else None, "flags": flags,
+            "drivers": [[n, round(v, 4)] for n, v in r["drivers"]] if isinstance(r.get("drivers"), list) else [],
+        })
+        per_sec[r["sector"]] = per_sec.get(r["sector"], 0) + 1
+        if th:
+            themes_used[th] = r["symbol"].replace(".TO", "")
+    return {
+        "as_of": str(asof.date()), "hold_days": H, "hold_until": hold_until.isoformat(),
+        "vol_state": vml.VOL_STATES[vol_i][2], "regime": reg.get("state"), "exposure": round(exposure, 3),
+        "risk_per_trade": round(risk, 4), "momentum_stress": bool(reg.get("momentum_stress")),
+        "picks": picks, "skipped": skipped,
+        "probability": ({k: v for k, v in barrier.items() if k != "tables"} if barrier else None),
+        "rules": [
+            "Ranked by size-adjusted score: a smaller company's score is pulled toward the middle, so a $500B company at 95 beats a $10B company at 100.",
+            "Skips stretched stocks (far above their 200-day average after a top-decile run, or up 200%+ in 3 years on an expensive valuation).",
+            "Skips crowded themes: groups of stocks that move together beyond the market and are full of recent winners. These fall together when the trade unwinds.",
+            "At most one stock per theme and two per sector.",
+            f"Position size: a stop-out costs about {risk:.1%} of the account ({RISK_PER_TRADE:.0%} scaled by market regime), capped at {MAX_POSITION:.0%}.",
+        ],
+    }
 
 
 def trailing_returns(port: pd.DataFrame, prices: dict[str, pd.DataFrame]) -> list[dict]:
@@ -395,6 +588,24 @@ def clean(v, nd=4):
     except (TypeError, ValueError):
         return v
     return round(f, nd) if math.isfinite(f) else None
+
+
+def _json_safe(o):
+    """Browsers cannot parse NaN/Infinity, so any that slip through become null."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_json_safe(v) for v in o]
+    if isinstance(o, (np.floating,)):
+        f = float(o)
+        return f if math.isfinite(f) else None
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.bool_,)):
+        return bool(o)
+    return o
 
 
 def run(root: Path, limit: int | None, workers: int) -> int:
@@ -457,13 +668,14 @@ def run(root: Path, limit: int | None, workers: int) -> int:
         log("WARN", "low fundamentals coverage (Yahoo rate limit?) - run the scan again; successful lookups are cached 24h")
 
     # ---------- machine-learning layer (walk-forward validated)
-    ml_report, reg = None, None
+    ml_report, reg, ml_res = None, None, None
     try:
         import vertex_ml
         res = vertex_ml.run_ml({s_: prices[s_] for s_ in usable + [BENCHMARK]},
                                dict(zip(df["symbol"], df["sector"])), log=lambda m: log("ML", m),
                                bench_closes={name: prices[sym]["Close"] for sym, name in BENCH_ETFS.items() if sym in prices})
         if res:
+            ml_res = res
             sc = res["scores"]
             df["ml_pct"] = df["symbol"].map(sc["ml_pct"])
             df["exp_excess"] = df["symbol"].map(sc["exp_excess"])
@@ -485,6 +697,13 @@ def run(root: Path, limit: int | None, workers: int) -> int:
                  f"(set by out-of-sample IC t-stat {ml_report['validation']['ic_t']:.2f})" if ml_report else
                  f"blend: fundamentals only (no model)")
     df = composite_and_signals(df, reg, w_ml)
+    df, themes = add_risk_context(df, ml_res["snapshot"] if ml_res else None, ml_res["theme_corr"] if ml_res else None)
+    for t in themes[:8]:
+        if t["crowded"] or t["stressed"]:
+            log("THEMES", f"{t['label']:<40} {t['size']:>3} stocks, {t['sectors']} sectors, 1M {t['ret_1m'] or 0:+.1%}"
+                          + ("  CROWDED" if t["crowded"] else "") + ("  FALLING" if t["stressed"] else ""))
+    log("RISK", f"{int(df['stretched'].sum())} stretched stocks; size-adjusted score range "
+                f"{df['adj_score'].min():.1f}-{df['adj_score'].max():.1f}")
     top = df.sort_values("composite", ascending=False).head(10)
     for _, r in top.iterrows():
         log("LEVELS", f"{r['symbol']:<9} comp={r['composite']:5.1f} ml={100 * (r['ml_pct'] if pd.notna(r['ml_pct']) else 0):5.1f} "
@@ -502,7 +721,26 @@ def run(root: Path, limit: int | None, workers: int) -> int:
         for _, r in port.iterrows():
             log("PORTF", f"{r['symbol']:<9} w={r['weight']:6.2%}  ${r['value']:>9,.0f}  {r['sector']}")
 
+    asof = prices[BENCHMARK].index[-1]
+    plans = trade_plans(df, prices, ml_res["barrier"] if ml_res else None, reg, asof)
+    for pk in plans["picks"]:
+        pr = (f"  P(target 1) {pk['p_t1']:.0%}  P(target 2) {pk['p_t2']:.0%}  P(stop) {pk['p_stop']:.0%}"
+              if pk.get("p_t1") is not None else "")
+        log("PLAN", f"{pk['symbol']:<9} buy {pk['buy_lo']:.2f}-{pk['buy_hi']:.2f}  stop {pk['stop']:.2f}  "
+                    f"sell {pk['t1']:.2f}-{pk['t2']:.2f}  by {pk['hold_until']}{pr}")
+    for sk in plans["skipped"][:6]:
+        log("PLAN", f"skipped {sk['symbol']:<9} {sk['reason']}")
+
     # ---------- outputs
+    prev_rank = {}
+    try:
+        old = json.loads((outdir / "screener.json").read_text())
+        ol = sorted([x for x in old.get("stocks", []) if x.get("score") is not None], key=lambda x: -x["score"])
+        prev_rank = {x["symbol"]: i + 1 for i, x in enumerate(ol)}
+        prev_date = old.get("price_date")
+    except Exception:
+        prev_date = None
+    df["rank"] = df["composite"].rank(ascending=False, method="first")
     stocks = []
     for _, r in df.iterrows():
         c = prices[r["symbol"]]["Close"]
@@ -527,6 +765,12 @@ def run(root: Path, limit: int | None, workers: int) -> int:
             "sma50": clean(r["sma50"]), "entry": clean(r["entry"]), "stop": clean(r["stop"]),
             "target": clean(r["target"]), "rr": clean(r["rr"], 2),
             "spark": [round(float(v), 2) for v in c.tail(60)],
+            "rank": int(r["rank"]) if pd.notna(r["rank"]) else None, "rank_prev": prev_rank.get(r["symbol"]),
+            "adj_score": clean(r["adj_score"], 2), "market_cap_usd": clean(r["mcap_usd"], 0),
+            "theme": r["theme_label"] if isinstance(r["theme_label"], str) else None,
+            "theme_crowded": bool(r["theme_crowded"]), "theme_stressed": bool(r["theme_stressed"]),
+            "stretched": bool(r["stretched"]), "stretch_why": r["stretch_why"] if isinstance(r["stretch_why"], str) else None,
+            "crowd_pct": clean(r["crowd_pct"], 3), "vs_200d": clean(r["vs_200d"]),
         })
     report = {
         "version": VERSION,
@@ -551,7 +795,22 @@ def run(root: Path, limit: int | None, workers: int) -> int:
                       "In a risk-off market regime, STRONG BUY also requires price above the 50-day average.",
             "portfolio": pstats.get("method", "") if len(port) else "",
             "alpha": "Jensen's alpha vs SPY from 1 year of daily returns, annualised. Descriptive, not predictive.",
+            "crash risk": "Three layers. (1) The model sees momentum crowding (each stock's beta to a long-short momentum factor), "
+                          "3-year reversal, and the market's volatility and drawdown, so it can learn that crowded winners do worse "
+                          "when markets are stressed; this is tested walk-forward like every other feature. (2) Themes: stocks are "
+                          "grouped by how they move together after removing the market, which catches bets that cross sectors (chip "
+                          "makers, data-centre builders and power utilities trading as one AI trade). Themes full of recent winners "
+                          "are marked crowded. (3) Stretched stocks are far above their 200-day average after a top-decile run, or "
+                          "up 200%+ in 3 years on an expensive valuation. Layers 2 and 3 are risk rules for the portfolio and the "
+                          "trade plans, not backtested signals.",
+            "size": "Size-adjusted score = 50 + (score - 50) x reliability, where reliability is 1.0 for companies worth $80B+, "
+                    "0.85 at $20B and 0.70 at $5B. Used to choose and size positions, not shown as the score.",
+            "trade plans": "Five picks with a buy zone (current price down to the pullback entry), a stop 2 ATR below (or just under "
+                           "the 20-day low), and targets at 1x and 2x the risk. Probabilities are historical frequencies from "
+                           "out-of-sample setups with the same model quintile, market volatility and distances in volatility units.",
             "research": "Signals and methods follow published research: momentum (Jegadeesh & Titman 1993); "
+                        "momentum crashes and volatility-managed momentum (Daniel & Moskowitz 2016; Barroso & Santa-Clara 2015); "
+                        "crowding (Lou & Polk 2022); long-term reversal (De Bondt & Thaler 1985); "
                         "industry momentum (Moskowitz & Grinblatt 1999); residual momentum (Blitz, Huij & Martens 2011); "
                         "52-week-high proximity (George & Hwang 2004); short-term reversal (Jegadeesh 1990); "
                         "low volatility and idiosyncratic volatility (Ang, Hodrick, Xing & Zhang 2006); "
@@ -562,6 +821,9 @@ def run(root: Path, limit: int | None, workers: int) -> int:
             "disclaimer": "Research and demonstration tool. Not investment advice. No trades are placed.",
         },
         "stocks": stocks,
+        "prev_scan_date": prev_date,
+        "plans": plans,
+        "themes": themes[:20],
         "ml": ml_report,
         "regime": reg,
         "portfolio": {
@@ -582,7 +844,7 @@ def run(root: Path, limit: int | None, workers: int) -> int:
         candles[s] = [[d.strftime("%Y-%m-%d"), round(float(o), 2), round(float(h), 2), round(float(l), 2),
                        round(float(c), 2), int(v) if not pd.isna(v) else 0]
                       for d, o, h, l, c, v in zip(t.index, t["Open"], t["High"], t["Low"], t["Close"], t["Volume"])]
-    (outdir / "screener.json").write_text(json.dumps(report))
+    (outdir / "screener.json").write_text(json.dumps(_json_safe(report)))
     (outdir / "candles.json").write_text(json.dumps(candles))
     log("DONE", f"wrote {outdir / 'screener.json'}  ({len(stocks)} stocks, {len(port)} holdings)")
     (outdir / "scan_log.txt").write_text("\n".join(_LOG[-1500:]))
@@ -595,7 +857,9 @@ def main() -> int:
     ap.add_argument("--root", default=".")
     ap.add_argument("--limit", type=int, default=None, help="scan a subset for a quick demo")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--years", type=int, default=PRICE_YEARS, help="years of price history (13 = faster, 27 = includes 2000-2002 and 2008)")
     a = ap.parse_args()
+    globals()["PRICE_YEARS"] = max(6, a.years)
     try:
         return run(Path(a.root).resolve(), a.limit, a.workers)
     except KeyboardInterrupt:
