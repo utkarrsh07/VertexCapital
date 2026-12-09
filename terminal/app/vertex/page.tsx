@@ -1086,7 +1086,7 @@ function Odo({ v, fmt, className }: { v: number | null | undefined; fmt: (x: num
         return (
           <span key={`d${k}`} className="vx-odo-d" aria-hidden>
             <span style={{ transform: `translateY(${-d * 10}%)`, transitionDelay: `${(chars.length - i) * 35}ms` }}>
-              {"0123456789".split("").map((n) => <i key={n}>{n}</i>)}
+              {"0123456789".split("").map((n) => <span key={n} className="vx-odo-n">{n}</span>)}
             </span>
           </span>
         );
@@ -1095,187 +1095,6 @@ function Odo({ v, fmt, className }: { v: number | null | undefined; fmt: (x: num
   );
 }
 
-/* ============================================================ 3D market map */
-const SIG_HEX: Record<string, string> = { "STRONG BUY": "#2fd38a", BUY: "#79c9a0", HOLD: "#6f7a9c", REDUCE: "#e8915b", SELL: "#ef5b52" };
-type MapPt = { s: Stock; x: number; y: number; z: number; mom: number; c: string; r: number; hi: boolean; d: number };
-
-function sprite(color: string) {
-  const c = document.createElement("canvas"); c.width = c.height = 64;
-  const g = c.getContext("2d")!, gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-  gr.addColorStop(0, "rgba(255,255,255,0.95)"); gr.addColorStop(0.18, color); gr.addColorStop(0.45, color + "55"); gr.addColorStop(1, color + "00");
-  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
-  return c;
-}
-
-function MarketMap3D({ stocks, highlight, onOpen }: { stocks: Stock[]; highlight: Set<string>; onOpen: (s: string) => void }) {
-  const [wrap, { w, h }] = useSize<HTMLDivElement>();
-  const cv = useRef<HTMLCanvasElement | null>(null);
-  const [tip, setTip] = useState<{ x: number; y: number; p: MapPt } | null>(null);
-  const st = useRef({ yaw: -0.65, pitch: 0.32, drag: null as null | { x: number; y: number; yaw: number; pitch: number; moved: boolean },
-    hover: -1, t0: 0, pause: 0, visible: true, proj: [] as { x: number; y: number; i: number }[] });
-  const pts = useMemo<MapPt[]>(() => {
-    const list = stocks.filter((s) => s.score != null);
-    // rank each axis so the cloud fills the box evenly (the ordering, and so the structure, is unchanged)
-    const rankOf = (vals: number[]) => { const o = vals.map((v, i) => [v, i] as [number, number]).sort((a, b) => a[0] - b[0]);
-      const r = new Array(vals.length).fill(0); o.forEach(([, i], k) => { r[i] = vals.length > 1 ? k / (vals.length - 1) : 0.5; }); return r; };
-    const mom = rankOf(list.map((s) => s.factors?.momentum_6m?.pct ?? (s.ml_score ?? 50) / 100));
-    const qual = rankOf(list.map((s) => s.quality_score ?? 50));
-    const val = rankOf(list.map((s) => s.value_score ?? 50));
-    return list.map((s, i) => {
-      const cap = s.market_cap_usd ?? s.market_cap ?? 2e10;
-      return { s, x: mom[i] * 1.9 - 0.95, y: qual[i] * 1.9 - 0.95, z: val[i] * 1.9 - 0.95, mom: mom[i],
-        c: SIG_HEX[s.signal] || SIG_HEX.HOLD, r: 1.3 + Math.max(0, Math.log10(cap / 4e9)) * 1.25, hi: highlight.has(s.symbol), d: (i * 37) % 500 };
-    });
-  }, [stocks, highlight]);
-  const links = useMemo(() => {
-    const g = new Map<string, number[]>();
-    pts.forEach((p, i) => { if (p.s.theme) g.set(p.s.theme, [...(g.get(p.s.theme) || []), i]); });
-    const out: [number, number, boolean][] = [];
-    g.forEach((ix) => {
-      if (ix.length < 3 || ix.length > 80) return;
-      const seen = new Set<string>();
-      ix.forEach((a) => {
-        let best = -1, bd = 9;
-        ix.forEach((b) => { if (a === b) return; const d = (pts[a].x - pts[b].x) ** 2 + (pts[a].y - pts[b].y) ** 2 + (pts[a].z - pts[b].z) ** 2; if (d < bd) { bd = d; best = b; } });
-        const k = a < best ? `${a}-${best}` : `${best}-${a}`;
-        if (best >= 0 && !seen.has(k)) { seen.add(k); out.push([a, best, !!pts[a].s.theme_crowded]); }
-      });
-    });
-    return out;
-  }, [pts]);
-
-  useEffect(() => {
-    const el = cv.current; if (!el || w < 50 || h < 50) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    el.width = w * dpr; el.height = h * dpr;
-    const ctx = el.getContext("2d")!;
-    const sprites: Record<string, HTMLCanvasElement> = {};
-    Object.values(SIG_HEX).forEach((c) => { sprites[c] = sprite(c); });
-    const still = reducedMotion();
-    const S = st.current; if (!S.t0) S.t0 = performance.now();
-    const io = new IntersectionObserver(([e]) => { S.visible = e.isIntersecting; }, { threshold: 0.05 });
-    io.observe(el);
-    let raf = 0, last = performance.now();
-    const css = getComputedStyle(el);
-    const ink = css.getPropertyValue("--mut").trim() || "#7d87a6";
-    const frame = (t: number) => {
-      raf = requestAnimationFrame(frame);
-      const dt = Math.min(0.05, (t - last) / 1000); last = t;
-      if (!S.visible) return;
-      if (!still && !S.drag && t > S.pause) S.yaw += dt * 0.11;
-      const cy0 = Math.cos(S.yaw), sy0 = Math.sin(S.yaw), cp = Math.cos(S.pitch), sp = Math.sin(S.pitch);
-      const R = Math.min(w * 0.3, h * 0.33), cx = w / 2, cy = h / 2 + h * 0.035, f = 7;
-      const P = (x: number, y: number, z: number) => {
-        const x1 = x * cy0 + z * sy0, z1 = -x * sy0 + z * cy0;
-        const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
-        const k = f / (f + z2);
-        return { x: cx + x1 * k * R, y: cy - y2 * k * R, k, z: z2 };
-      };
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-      // box and floor grid
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = "rgba(140,160,220,0.13)";
-      const V = [-1, 1];
-      ctx.beginPath();
-      for (const a of V) for (const b of V) {
-        let p = P(-1, a, b), q = P(1, a, b); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
-        p = P(a, -1, b); q = P(a, 1, b); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
-        p = P(a, b, -1); q = P(a, b, 1); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
-      }
-      ctx.stroke();
-      ctx.strokeStyle = "rgba(140,160,220,0.06)";
-      ctx.beginPath();
-      for (let g = -0.5; g <= 0.5; g += 0.5) {
-        let p = P(g, -1, -1), q = P(g, -1, 1); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
-        p = P(-1, -1, g); q = P(1, -1, g); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y);
-      }
-      ctx.stroke();
-      ctx.font = "600 11px Archivo, system-ui, sans-serif"; ctx.fillStyle = ink; ctx.textAlign = "center";
-      const lab = (x: number, y: number, z: number, s: string) => { const p = P(x, y, z); ctx.fillText(s, p.x, p.y); };
-      lab(1.22, -1, -1, "Momentum +"); lab(-1, 1.1, -1, "Quality +"); lab(-1, -1, 1.25, "Value +");
-      // entrance: points fly out from the centre, slightly staggered
-      const age = still ? 1e9 : t - S.t0;
-      const ease = (k: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, k)), 3);
-      const proj = pts.map((p, i) => { const e = ease((age - p.d) / 1100); return { ...P(p.x * e, p.y * e, p.z * e), i, e }; });
-      // theme links
-      ctx.lineWidth = 0.8;
-      for (const [a, b, hot] of links) {
-        const A = proj[a], B = proj[b];
-        if (A.e < 1 || B.e < 1) continue;
-        ctx.strokeStyle = hot ? "rgba(232,178,91,0.30)" : "rgba(150,170,230,0.10)";
-        ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(B.x, B.y); ctx.stroke();
-      }
-      // points, back to front, additive glow
-      const order = [...proj].sort((a, b) => b.z - a.z);
-      ctx.globalCompositeOperation = "lighter";
-      for (const q of order) {
-        const p = pts[q.i];
-        const sz = p.r * 5.2 * q.k * (q.i === S.hover ? 1.8 : 1) * (0.4 + 0.6 * q.e);
-        ctx.globalAlpha = (0.55 + 0.45 * (1 - (q.z + 1.5) / 3)) * q.e;
-        ctx.drawImage(sprites[p.c], q.x - sz / 2, q.y - sz / 2, sz, sz);
-      }
-      ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
-      // top picks: ring + ticker
-      ctx.font = "700 10.5px Archivo, system-ui, sans-serif"; ctx.textAlign = "left";
-      for (const q of order) {
-        const p = pts[q.i];
-        if (!(p.hi || q.i === S.hover) || q.e < 1) continue;
-        ctx.strokeStyle = q.i === S.hover ? "#ffffff" : "rgba(255,255,255,0.55)"; ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.arc(q.x, q.y, p.r * 1.6 * q.k + 3, 0, Math.PI * 2); ctx.stroke();
-        ctx.fillStyle = "rgba(235,240,255,0.92)";
-        ctx.fillText(tick(p.s.symbol), q.x + p.r * 1.6 * q.k + 6, q.y + 3.5);
-      }
-      S.proj = proj.map((q) => ({ x: q.x, y: q.y, i: q.i }));
-    };
-    raf = requestAnimationFrame(frame);
-    return () => { cancelAnimationFrame(raf); io.disconnect(); };
-  }, [w, h, pts, links]);
-
-  const pick = (e: React.PointerEvent) => {
-    const r = e.currentTarget.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
-    let best = -1, bd = 14 * 14;
-    for (const q of st.current.proj) { const d = (q.x - mx) ** 2 + (q.y - my) ** 2; if (d < bd) { bd = d; best = q.i; } }
-    return { best, mx, my };
-  };
-  return (
-    <div ref={wrap} className="vx-map3d"
-      onPointerDown={(e) => { const S = st.current; S.drag = { x: e.clientX, y: e.clientY, yaw: S.yaw, pitch: S.pitch, moved: false }; e.currentTarget.setPointerCapture(e.pointerId); }}
-      onPointerMove={(e) => {
-        const S = st.current;
-        if (S.drag) {
-          const dx = e.clientX - S.drag.x, dy = e.clientY - S.drag.y;
-          if (Math.abs(dx) + Math.abs(dy) > 3) S.drag.moved = true;
-          S.yaw = S.drag.yaw + dx * 0.008; S.pitch = Math.max(-0.2, Math.min(1.1, S.drag.pitch + dy * 0.006));
-          setTip(null); return;
-        }
-        const { best, mx, my } = pick(e);
-        S.hover = best;
-        setTip(best >= 0 ? { x: mx, y: my, p: pts[best] } : null);
-      }}
-      onPointerUp={(e) => {
-        const S = st.current, moved = S.drag?.moved; S.drag = null; S.pause = performance.now() + 2500;
-        if (!moved) { const { best } = pick(e); if (best >= 0) onOpen(pts[best].s.symbol); }
-      }}
-      onPointerLeave={() => { st.current.hover = -1; setTip(null); }}>
-      <canvas ref={cv} style={{ width: w, height: h }} />
-      {tip && (
-        <div className="vx-map-tip" style={{ left: Math.min(tip.x + 14, w - 230), top: Math.max(6, tip.y - 10) }}>
-          <div><b>{tick(tip.p.s.symbol)}</b> <span className={cls("vx-sig", sigCls(tip.p.s.signal))}>{SIG_SHORT[tip.p.s.signal]}</span></div>
-          <div className="vx-muted">{tip.p.s.name}</div>
-          <div className="vx-map-tg">
-            <span>Score <b>{fx(tip.p.s.score, 1)}</b></span>
-            <span>Momentum <b>{Math.round(tip.p.mom * 100)}</b></span>
-            <span>Quality <b>{fmtPctile(tip.p.s.quality_score)}</b></span>
-            <span>Value <b>{fmtPctile(tip.p.s.value_score)}</b></span>
-          </div>
-          {tip.p.s.theme && <div className="vx-muted sm">Moves with {tip.p.s.theme}{tip.p.s.theme_crowded ? " (crowded)" : ""}</div>}
-        </div>
-      )}
-    </div>
-  );
-}
-const fmtPctile = (v?: number | null) => (v == null ? "—" : String(Math.round(v)));
 
 /* ============================================================ buy today (trade plans) */
 const capFmt = (v?: number | null) => v == null ? "—" : v >= 1e12 ? `$${(v / 1e12).toFixed(2)}T` : `$${(v / 1e9).toFixed(v >= 1e11 ? 0 : 1)}B`;
@@ -1478,7 +1297,6 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
     return out;
   }, [ranked, mkt]);
   const key = picks.map((p) => p.symbol).join(",");
-  const hiMemo = useMemo(() => new Set(key.split(",")), [key]);
   useEffect(() => {
     if (!key) return;
     let dead = false;
@@ -1492,7 +1310,6 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
 
   if (!report) return <main className="vx-picks"><h1 className="vx-h1">Today&apos;s top picks</h1><section className="vx-card vx-pad">Run a scan first.</section></main>;
   const s = picks.find((p) => p.symbol === selSym) || picks[0];
-  const hiSet = hiMemo;
   const nItems = s ? news[s.symbol.toUpperCase()] : undefined;
   const rankOf = (x: Stock) => ranked.indexOf(x) + 1;
   const sectors = new Set(picks.map((p) => p.sector)).size;
@@ -1511,20 +1328,6 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
           {(["All", "S&P 500", "TSX 60"] as const).map((m) => <button key={m} className={cls(mkt === m && "on")} onClick={() => { setMkt(m); setSelSym(null); }}>{m}</button>)}
         </div>
       </div>
-
-      <section className="vx-card vx-mapcard">
-        <div className="vx-map-h">
-          <div>
-            <h3>The whole market in 3D</h3>
-            <p className="vx-muted sm">{report.stocks.filter((x) => x.score != null).length} stocks placed by momentum, quality and value. Colour is the model&apos;s signal, size is company value, and faint lines join stocks that move together (amber when the group is crowded). Ringed stocks are today&apos;s picks.</p>
-          </div>
-          <div className="vx-map-leg">
-            {Object.entries(SIG_HEX).map(([k, c]) => <span key={k}><i style={{ background: c, boxShadow: `0 0 8px ${c}` }} />{SIG_SHORT[k]}</span>)}
-          </div>
-        </div>
-        <MarketMap3D stocks={report.stocks} highlight={hiSet} onOpen={onOpen} />
-        <div className="vx-map-foot vx-muted sm">Drag to turn it · hover a dot for details · click to open it in the Strategy Terminal</div>
-      </section>
 
       <div className="vx-pk">
         <section className="vx-card vx-pk-list">
@@ -1605,326 +1408,12 @@ function TopPicks({ report, px, chg, onOpen }: { report: Report | null; px: (s: 
   );
 }
 
-/* ============================================================ options lab */
-type OptRow = { strike: number; bid: number | null; ask: number | null; last: number | null; iv: number | null; volume: number; oi: number };
-type Chain = { symbol: string; spot: number; rate: number; expiry: string; dte: number; expirations: string[];
-  calls: OptRow[]; puts: OptRow[]; source: string; error?: string };
-type Leg = { side: 1 | -1; kind: "call" | "put" | "stock"; strike: number; price: number; iv: number; row?: OptRow };
-type Strat = { key: string; name: string; idea: string; legs: Leg[]; capital: number; warn: string[] };
-
-const ncdf = (x: number) => {
-  const t = 1 / (1 + 0.2316419 * Math.abs(x));
-  const d = 0.3989423 * Math.exp(-x * x / 2);
-  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
-  return x > 0 ? 1 - p : p;
-};
-const npdf = (x: number) => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI);
-
-/** Black-Scholes price and Greeks for one option (per share). */
-function bs(S: number, K: number, T: number, r: number, iv: number, call: boolean) {
-  if (T <= 0 || iv <= 0) {
-    const intr = Math.max(0, call ? S - K : K - S);
-    return { price: intr, delta: call ? (S > K ? 1 : 0) : (S < K ? -1 : 0), gamma: 0, theta: 0, vega: 0 };
-  }
-  const sq = Math.sqrt(T), d1 = (Math.log(S / K) + (r + iv * iv / 2) * T) / (iv * sq), d2 = d1 - iv * sq;
-  const disc = Math.exp(-r * T);
-  const price = call ? S * ncdf(d1) - K * disc * ncdf(d2) : K * disc * ncdf(-d2) - S * ncdf(-d1);
-  const delta = call ? ncdf(d1) : ncdf(d1) - 1;
-  const gamma = npdf(d1) / (S * iv * sq);
-  const theta = (-S * npdf(d1) * iv / (2 * sq) - (call ? 1 : -1) * r * K * disc * ncdf(call ? d2 : -d2)) / 365;
-  const vega = S * npdf(d1) * sq / 100;
-  return { price, delta, gamma, theta, vega };
-}
-/** Chance the stock finishes above x at expiry, from the market's implied volatility (risk-neutral). */
-const probAbove = (S: number, x: number, T: number, r: number, iv: number) =>
-  T <= 0 || iv <= 0 ? (S > x ? 1 : 0) : ncdf((Math.log(S / x) + (r - iv * iv / 2) * T) / (iv * Math.sqrt(T)));
-
-const mid = (o?: OptRow) => !o ? 0 : o.bid != null && o.ask != null && o.ask > 0 ? (o.bid + o.ask) / 2 : (o.last ?? 0);
-const nearest = (rows: OptRow[], x: number, f: (o: OptRow) => boolean = () => true) =>
-  rows.filter((o) => f(o) && (o.ask ?? 0) > 0).sort((a, b) => Math.abs(a.strike - x) - Math.abs(b.strike - x))[0];
-
-function legValue(l: Leg, S: number, T: number, r: number) {
-  if (l.kind === "stock") return S;
-  return bs(S, l.strike, T, r, l.iv, l.kind === "call").price;
-}
-/** P&L per 1 contract (100 shares) at stock price S with T years left. */
-function pnl(st: Strat, S: number, T: number, r: number) {
-  return st.legs.reduce((t, l) => t + l.side * (legValue(l, S, T, r) - l.price), 0) * 100;
-}
-
-function buildStrategies(ch: Chain, s: Stock): Strat[] {
-  const S = ch.spot, T = Math.max(ch.dte, 0.5) / 365;
-  const ivs = [...ch.calls, ...ch.puts].map((o) => o.iv).filter((v): v is number => v != null && v > 0.03 && v < 3);
-  const atm = nearest(ch.calls, S);
-  const atmIv = atm?.iv && atm.iv > 0.03 && atm.iv < 3 ? atm.iv : ivs.length ? ivs.sort((a, b) => a - b)[Math.floor(ivs.length / 2)] : 0.35;
-  const ivOf = (o?: OptRow) => (o?.iv && o.iv > 0.03 && o.iv < 3 ? o.iv : atmIv);
-  const thin = (o?: OptRow) => !o || !o.bid || !o.ask || (o.ask - o.bid) / Math.max(0.01, (o.ask + o.bid) / 2) > 0.25 || o.oi < 100;
-  const earn = s.earnings_date && s.earnings_date <= ch.expiry && s.earnings_date >= new Date().toISOString().slice(0, 10)
-    ? [`Earnings on ${s.earnings_date} fall before expiry. Implied volatility usually drops sharply after the report.`] : [];
-  const out: Strat[] = [];
-  const add = (key: string, name: string, idea: string, legs: Leg[], capital: number, rows: (OptRow | undefined)[]) => {
-    const w = [...earn];
-    if (rows.some(thin)) w.unshift("Thin market: wide bid/ask spread or low open interest. Use limit orders near the mid price.");
-    out.push({ key, name, idea, legs, capital, warn: w });
-  };
-  const L = (side: 1 | -1, kind: "call" | "put", o: OptRow): Leg => ({ side, kind, strike: o.strike, price: mid(o), iv: ivOf(o), row: o });
-
-  const c1 = nearest(ch.calls, Math.max(s.entry, Math.min(S, s.entry * 1.03)));
-  const c2 = c1 ? nearest(ch.calls, s.target, (o) => o.strike > c1.strike) : undefined;
-  if (c1 && c2) {
-    const debit = mid(c1) - mid(c2);
-    add("spread", "Bull call spread", `Pay ${money(debit * 100)} for the right to profit if ${tick(s.symbol)} climbs toward the model's ${fx(s.target)} target. Loss is capped at what you pay.`,
-      [L(1, "call", c1), L(-1, "call", c2)], debit * 100, [c1, c2]);
-  }
-  const p1 = nearest(ch.puts, s.entry, (o) => o.strike <= S);
-  if (p1) {
-    add("csp", "Cash-secured put", `Get paid ${money(mid(p1) * 100)} now; if ${tick(s.symbol)} falls to ${fx(p1.strike)} (near the entry zone) you buy 100 shares there. Needs ${money(p1.strike * 100)} in cash set aside.`,
-      [L(-1, "put", p1)], p1.strike * 100, [p1]);
-  }
-  const cc = nearest(ch.calls, s.target, (o) => o.strike >= S);
-  if (cc) {
-    add("cc", "Covered call", `Own 100 shares and sell a ${fx(cc.strike)} call near the target for ${money(mid(cc) * 100)}. You keep gains up to the strike plus the premium.`,
-      [{ side: 1, kind: "stock", strike: 0, price: S, iv: 0 }, L(-1, "call", cc)], S * 100, [cc]);
-  }
-  const pp = nearest(ch.puts, s.stop, (o) => o.strike <= S);
-  if (pp) {
-    add("pp", "Protective put", `Own 100 shares and buy a ${fx(pp.strike)} put near the stop for ${money(mid(pp) * 100)}. It caps your loss below the stop until expiry.`,
-      [{ side: 1, kind: "stock", strike: 0, price: S, iv: 0 }, L(1, "put", pp)], (S + mid(pp)) * 100, [pp]);
-  }
-  void T;
-  return out;
-}
-
-function stratStats(st: Strat, ch: Chain) {
-  const S = ch.spot, r = ch.rate, T = Math.max(ch.dte, 0.5) / 365;
-  const lo = S * 0.3, hi = S * 2.2, n = 400;
-  let maxG = -Infinity, maxL = Infinity;
-  const be: number[] = [];
-  let prev: number | null = null, prevX = lo;
-  for (let i = 0; i <= n; i++) {
-    const x = lo + ((hi - lo) * i) / n, v = pnl(st, x, 0, r);
-    maxG = Math.max(maxG, v); maxL = Math.min(maxL, v);
-    if (prev != null && Math.sign(v) !== Math.sign(prev) && v !== 0) be.push(prevX + (x - prevX) * (-prev / (v - prev)));
-    prev = v; prevX = x;
-  }
-  const atZero = pnl(st, 0.0001, 0, r);
-  const unlimited = pnl(st, hi * 3, 0, r) > maxG + 1;
-  const iv = st.legs.find((l) => l.kind !== "stock")?.iv ?? 0.35;
-  let pop = 0;
-  if (be.length) {
-    const rising = pnl(st, be[0] * 1.05, 0, r) > 0;
-    pop = rising ? probAbove(S, be[0], T, r, iv) : 1 - probAbove(S, be[0], T, r, iv);
-  }
-  const g = st.legs.reduce((a, l) => {
-    if (l.kind === "stock") return { ...a, delta: a.delta + l.side };
-    const q = bs(S, l.strike, T, r, l.iv, l.kind === "call");
-    return { delta: a.delta + l.side * q.delta, theta: a.theta + l.side * q.theta, vega: a.vega + l.side * q.vega };
-  }, { delta: 0, theta: 0, vega: 0 });
-  return { maxGain: unlimited ? Infinity : maxG, maxLoss: Math.min(maxL, atZero), breakevens: be, pop, iv,
-    delta: g.delta * 100, theta: g.theta * 100, vega: g.vega * 100 };
-}
-
-function PayoffChart({ st, ch, s }: { st: Strat; ch: Chain; s: Stock }) {
-  const [ref, { w }] = useSize<HTMLDivElement>();
-  const [hx, setHx] = useState<number | null>(null);
-  const h = 280, L = 56, R = 16, T0 = 14, B = 26;
-  const S = ch.spot, r = ch.rate, T = Math.max(ch.dte, 0.5) / 365;
-  const lo = Math.min(S * 0.75, s.stop * 0.95), hi = Math.max(S * 1.25, s.target * 1.05), n = 160;
-  const xs = Array.from({ length: n + 1 }, (_, i) => lo + ((hi - lo) * i) / n);
-  const atExp = xs.map((x) => pnl(st, x, 0, r));
-  const today = xs.map((x) => pnl(st, x, T, r));
-  const ymin = Math.min(...atExp, ...today), ymax = Math.max(...atExp, ...today), pad = (ymax - ymin) * 0.1 || 50;
-  const cw = Math.max(10, w - L - R), ch2 = h - T0 - B;
-  const X = (x: number) => L + ((x - lo) / (hi - lo)) * cw;
-  const Y = (v: number) => T0 + ((ymax + pad - v) / (ymax - ymin + 2 * pad)) * ch2;
-  const path = (ys: number[]) => ys.map((v, i) => `${i ? "L" : "M"}${X(xs[i]).toFixed(1)},${Y(v).toFixed(1)}`).join("");
-  const zero = Y(0);
-  const pos = `${path(atExp.map((v) => Math.max(v, 0)))}L${X(hi)},${zero}L${X(lo)},${zero}Z`;
-  const neg = `${path(atExp.map((v) => Math.min(v, 0)))}L${X(hi)},${zero}L${X(lo)},${zero}Z`;
-  const marks: [string, number, string][] = [["Stop", s.stop, "var(--dn)"], ["Now", S, "var(--txt)"], ["Target", s.target, "var(--up)"]];
-  const hv = hx != null ? { x: hx, e: pnl(st, hx, 0, r), t: pnl(st, hx, T, r) } : null;
-  return (
-    <div ref={ref} className="vx-pay" style={{ minHeight: h }}
-      onMouseMove={(e) => { const b = e.currentTarget.getBoundingClientRect(); const x = lo + ((e.clientX - b.left - L) / cw) * (hi - lo); setHx(x >= lo && x <= hi ? x : null); }}
-      onMouseLeave={() => setHx(null)}>
-      {w > 60 && (
-        <svg width={w} height={h}>
-          <clipPath id="vx-pay-clip"><rect x={L} y={T0} width={cw} height={ch2} /></clipPath>
-          {(() => {
-            const span = ymax - ymin + 2 * pad, raw = span / 5, mag = Math.pow(10, Math.floor(Math.log10(raw)));
-            const step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((k) => k >= raw) || raw;
-            const ticks: number[] = [];
-            for (let v = Math.ceil((ymin - pad) / step) * step; v <= ymax + pad; v += step) ticks.push(v);
-            return ticks.map((v) => (
-              <g key={v}><line x1={L} x2={L + cw} y1={Y(v)} y2={Y(v)} className="vx-grid" />
-                <text x={L - 6} y={Y(v) + 3} textAnchor="end" className="vx-axis">{v === 0 ? "$0" : `${v > 0 ? "+" : "−"}$${Math.abs(v).toLocaleString("en-US")}`}</text></g>
-            ));
-          })()}
-          <g clipPath="url(#vx-pay-clip)">
-            <path d={pos} fill="var(--up)" opacity={0.14} />
-            <path d={neg} fill="var(--dn)" opacity={0.14} />
-            <line x1={L} x2={L + cw} y1={zero} y2={zero} stroke="var(--mut)" />
-            <path d={path(today)} fill="none" stroke="var(--mut)" strokeDasharray="4 4" strokeWidth={1.3} />
-            <path d={path(atExp)} fill="none" stroke="var(--acc)" strokeWidth={2.4} className="vx-draw" pathLength={1} />
-          </g>
-          {marks.map(([k, v, c]) => (
-            <g key={k}>
-              <line x1={X(v)} x2={X(v)} y1={T0} y2={T0 + ch2} stroke={c} strokeDasharray="2 4" opacity={0.7} />
-              <text x={X(v)} y={h - 8} textAnchor="middle" fill={c} className="vx-plv">{k} {fx(v)}</text>
-            </g>
-          ))}
-          {hv && (
-            <g>
-              <line x1={X(hv.x)} x2={X(hv.x)} y1={T0} y2={T0 + ch2} className="vx-cross" />
-              <circle cx={X(hv.x)} cy={Y(hv.e)} r={4} fill="var(--acc)" />
-            </g>
-          )}
-        </svg>
-      )}
-      <div className="vx-pay-leg">
-        <span><i style={{ background: "var(--acc)" }} />At expiry ({ch.expiry})</span>
-        <span><i className="dash" />Today</span>
-        {hv && <span className="vx-pay-hv">If {tick(s.symbol)} is {fx(hv.x)}: <b className={hv.e >= 0 ? "up" : "dn"}>{hv.e >= 0 ? "+" : "−"}{money(Math.abs(hv.e))}</b> at expiry · {hv.t >= 0 ? "+" : "−"}{money(Math.abs(hv.t))} today</span>}
-      </div>
-    </div>
-  );
-}
-
-function OptionsLab({ report, px, onOpen }: { report: Report | null; px: (s: Stock) => number; onOpen: (s: string) => void }) {
-  const us = useMemo(() => (report?.stocks || []).filter((s) => !s.symbol.endsWith(".TO") && s.score != null)
-    .sort((a, b) => (b.score ?? 0) - (a.score ?? 0)), [report]);
-  const [sym, setSym] = useState<string | null>(null);
-  const [q, setQ] = useState("");
-  const [expiry, setExpiry] = useState<string>("");
-  const [chain, setChain] = useState<Chain | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [pick, setPick] = useState("spread");
-  const s = us.find((x) => x.symbol === sym) || us.find((x) => isBuy(x.signal)) || us[0];
-  const list = useMemo(() => {
-    const qq = q.trim().toUpperCase();
-    return (qq ? us.filter((x) => x.symbol.includes(qq) || x.name.toUpperCase().includes(qq)) : us.filter((x) => isBuy(x.signal))).slice(0, 40);
-  }, [us, q]);
-  useEffect(() => {
-    if (!s) return;
-    let dead = false;
-    setLoading(true);
-    fetch(`/api/vertex/options?symbol=${encodeURIComponent(s.symbol)}${expiry ? `&expiry=${expiry}` : ""}&ref=${px(s).toFixed(2)}`)
-      .then((r) => r.json()).then((j) => { if (!dead) setChain(j); }).catch(() => { if (!dead) setChain({ error: "Request failed." } as Chain); })
-      .finally(() => { if (!dead) setLoading(false); });
-    return () => { dead = true; };
-  }, [s?.symbol, expiry]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const strats = useMemo(() => (chain && !chain.error && s ? buildStrategies(chain, s) : []), [chain, s]);
-  const stats = useMemo(() => Object.fromEntries(strats.map((st) => [st.key, stratStats(st, chain as Chain)])), [strats, chain]);
-  const cur = strats.find((x) => x.key === pick) || strats[0];
-  const cs = cur ? stats[cur.key] : null;
-  const atmIv = cs?.iv;
-  const move = chain && !chain.error && atmIv ? chain.spot * atmIv * Math.sqrt(Math.max(chain.dte, 0.5) / 365) : null;
-  const legTxt = (l: Leg) => l.kind === "stock" ? `${l.side > 0 ? "Own" : "Short"} 100 shares at ${fx(l.price)}`
-    : `${l.side > 0 ? "Buy" : "Sell"} 1 ${tick(chain?.symbol || "")} ${fx(l.strike, l.strike % 1 ? 1 : 0)} ${l.kind} · ${fx(l.price)} mid${l.row ? ` (bid ${fx(l.row.bid)} / ask ${fx(l.row.ask)}, OI ${l.row.oi.toLocaleString()})` : ""}`;
-  const m = (v: number) => (v === Infinity ? "Unlimited" : `${v >= 0 ? "+" : "−"}${money(Math.abs(v))}`);
-
-  if (!report) return <main className="vx-opt"><h1 className="vx-h1">Options Lab</h1><section className="vx-card vx-pad">Run a scan first.</section></main>;
-  return (
-    <main className="vx-opt">
-      <div className="vx-mhead">
-        <div>
-          <h1 className="vx-h1">Options Lab</h1>
-          <p className="vx-sub2">Defined-risk option ideas built from each stock&apos;s entry, stop and target. US-listed stocks only. Ideas, not orders: nothing here places a trade.</p>
-        </div>
-      </div>
-      <div className="vx-ol">
-        <section className="vx-card vx-ol-list">
-          <div className="vx-search"><span className="vx-in">{I.search}<input placeholder="Search any US stock" value={q} onChange={(e) => setQ(e.target.value)} /></span></div>
-          <div className="vx-muted sm vx-ol-cap">{q ? "Search results" : "Buy-rated US stocks"}</div>
-          {list.map((x) => (
-            <button key={x.symbol} className={cls("vx-ol-row", x.symbol === s?.symbol && "on")} onClick={() => { setSym(x.symbol); setExpiry(""); }}>
-              <span><b>{tick(x.symbol)}</b><small>{x.name}</small></span>
-              <span className={cls("vx-sig", sigCls(x.signal))}>{SIG_SHORT[x.signal]}</span>
-              <span className="vx-num">{fx(px(x))}</span>
-            </button>
-          ))}
-        </section>
-
-        {s && (
-          <section className="vx-card vx-ol-main">
-            <div className="vx-pd-h">
-              <div>
-                <div className="vx-pd-t"><b>{tick(s.symbol)}</b><span className={cls("vx-sig", sigCls(s.signal))}>{SIG_SHORT[s.signal]}</span>{earningsChip(s.earnings_date)}</div>
-                <div className="vx-muted">{s.name} · entry {fx(s.entry)} · stop {fx(s.stop)} · target {fx(s.target)}</div>
-              </div>
-              <div className="vx-ol-exp">
-                <label className="vx-muted sm" htmlFor="vx-exp">Expiry</label>
-                <select id="vx-exp" value={chain?.expiry || ""} onChange={(e) => setExpiry(e.target.value)} disabled={!chain?.expirations}>
-                  {(chain?.expirations || []).map((e) => {
-                    const d = Math.round((new Date(e + "T16:00:00").getTime() - Date.now()) / 86400000);
-                    return <option key={e} value={e}>{e} ({d}d)</option>;
-                  })}
-                </select>
-              </div>
-            </div>
-
-            {loading && <div className="vx-empty sm">Loading option chain…</div>}
-            {!loading && chain?.error && <div className="vx-empty sm">{chain.error}</div>}
-            {!loading && chain && !chain.error && (
-              <>
-                <div className="vx-pd-stats">
-                  <div><span>Share price</span><b>{fx(chain.spot)}</b><small>{chain.source === "mock" ? "demo chain" : "Yahoo, delayed"}</small></div>
-                  <div><span>Implied volatility</span><b>{pct(atmIv, 0, false)}</b><small>at the money</small></div>
-                  <div><span>Expected move by expiry</span><b>±{fx(move)}</b><small>±{pct(move != null ? move / chain.spot : null, 1, false)} · 1 std. dev.</small></div>
-                  <div><span>Days to expiry</span><b>{chain.dte}</b><small>{chain.expiry}</small></div>
-                </div>
-
-                <div className="vx-ol-tabs" role="tablist">
-                  {strats.map((st) => (
-                    <button key={st.key} role="tab" aria-selected={cur?.key === st.key} className={cls(cur?.key === st.key && "on")} onClick={() => setPick(st.key)}>
-                      <b>{st.name}</b>
-                      <span>Chance of profit {pct(stats[st.key].pop, 0, false)}</span>
-                    </button>
-                  ))}
-                </div>
-
-                {cur && cs && (
-                  <div className="vx-ol-body">
-                    <p className="vx-ol-idea">{cur.idea}</p>
-                    <PayoffChart st={cur} ch={chain} s={s} />
-                    <div className="vx-ol-grid">
-                      <div className="vx-ol-k">
-                        <span>Max loss</span><b className="dn">{m(cs.maxLoss)}</b>
-                        <span>Max gain</span><b className="up">{m(cs.maxGain)}</b>
-                        <span>Breakeven</span><b>{cs.breakevens.length ? cs.breakevens.map((b) => fx(b)).join(" / ") : "—"}</b>
-                        <span>Chance of profit</span><b className="vx-acc">{pct(cs.pop, 0, false)}</b>
-                        <span>Capital required</span><b>{money(cur.capital)}</b>
-                        <span>Delta / theta / vega</span><b>{cs.delta.toFixed(0)} · {cs.theta >= 0 ? "+" : "−"}${Math.abs(cs.theta).toFixed(2)}/day · {cs.vega.toFixed(1)}</b>
-                      </div>
-                      <div>
-                        <h4>Legs (1 contract = 100 shares)</h4>
-                        <ul className="vx-legs">{cur.legs.map((l, i) => <li key={i}>{legTxt(l)}</li>)}</ul>
-                        {cur.warn.map((w) => <div key={w} className="vx-warn">{w}</div>)}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-            <div className="vx-pd-f">
-              <span className="vx-muted sm">Prices are mid-market and delayed; fills will differ. Chance of profit uses implied volatility (market-implied odds, not a forecast).</span>
-              <button className="vx-p2-open" onClick={() => onOpen(s.symbol)}>Open in Strategy Terminal</button>
-            </div>
-          </section>
-        )}
-      </div>
-      <div className="vx-disc">Education and research only, not advice. Options can lose 100% of their value quickly; every idea here has a defined maximum loss, shown above. Not backtested: free data has no option price history.</div>
-    </main>
-  );
-}
-
 /* ============================================================ page */
 export default function VertexPage() {
   const [report, setReport] = useState<Report | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [savedLog, setSavedLog] = useState<string[]>([]);
-  const [view, setView] = useState<"terminal" | "dashboard" | "buy" | "market" | "model" | "options">("terminal");
+  const [view, setView] = useState<"terminal" | "dashboard" | "buy" | "market" | "model">("terminal");
   const [universe, setUniverse] = useState("All");
   const [sel, setSel] = useState<string | null>(null);
   const [candles, setCandles] = useState<Candle[]>([]);
@@ -2154,7 +1643,6 @@ export default function VertexPage() {
           <button className={cls(view === "buy" && "on")} onClick={() => setView("buy")}>{I.dash}Buy Today</button>
           <button className={cls(view === "market" && "on")} onClick={() => setView("market")}>{I.grid}Market</button>
           <button className={cls(view === "terminal" && "on")} onClick={() => setView("terminal")}>{I.term}Strategy Terminal</button>
-          <button className={cls(view === "options" && "on")} onClick={() => setView("options")}>{I.term}Options Lab</button>
           <button className={cls(view === "model" && "on")} onClick={() => setView("model")}>{I.book}Model</button>
           <button onClick={() => setShowMethod(true)}>{I.book}Methodology</button>
           <button onClick={runScan} disabled={scanning}>{I.refresh}{scanning ? "Scanning…" : "Run Scan"}</button>
@@ -2215,8 +1703,6 @@ export default function VertexPage() {
 
       {view === "buy" ? (
         <BuyToday report={report} px={px} onOpen={(sym) => { setSel(sym); setView("terminal"); }} />
-      ) : view === "options" ? (
-        <OptionsLab report={report} px={px} onOpen={(sym) => { setSel(sym); setView("terminal"); }} />
       ) : view === "model" ? (
         <ModelView report={report} />
       ) : view === "market" ? (
