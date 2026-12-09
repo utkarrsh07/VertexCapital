@@ -21,7 +21,8 @@ FEATURE_REFS = {
     "ma50": "Brock, Lakonishok & LeBaron (1992)", "ma200": "Brock, Lakonishok & LeBaron (1992)",
     "max21": "Bali, Cakici & Whitelaw (2011)", "illiq": "Amihud (2002)", "volshock": "Gervais, Kaniel & Mingelgrin (2001)",
     "rsi14": "Wilder (1978)", "smom": "Moskowitz & Grinblatt (1999)", "rmom": "Blitz, Huij & Martens (2011)",
-    "imom": "Moskowitz & Grinblatt (1999)",
+    "imom": "Moskowitz & Grinblatt (1999)", "rev_36": "De Bondt & Thaler (1985)",
+    "crowd": "Daniel & Moskowitz (2016); Lou & Polk (2022)",
 }
 
 
@@ -104,7 +105,9 @@ A quantitative equity research terminal. VertexCapital ranks {n_stocks} S&P 500 
 - **Fundamental model**: nine factors (valuation, growth, profitability, balance sheet, risk, momentum) ranked within each GICS sector.
 - **Evidence-weighted blend**: the machine-learning share of each score is set every scan by its own out-of-sample t-statistic (25% with no edge, up to 65%).
 - **Trade levels** from volatility (ATR): entry zone, stop and target for every stock.
-- **Portfolio construction**: top-ranked names sized by score and volatility, sector caps, Ledoit-Wolf covariance, a volatility target and a market-regime filter.
+- **Crash awareness**: momentum-crowding and market-stress features inside the model, plus risk rules that group stocks into themes by how they move together (catching bets that cross sectors, like chips, data-centre builders and utilities trading as one AI trade) and skip crowded themes and stretched stocks.
+- **Trade plans ("Buy Today")**: five ideas with a buy zone, stop, two targets, a 30-day hold and the historical probability of reaching each target before the stop, estimated from out-of-sample setups and checked on years the tables never saw.
+- **Portfolio construction**: top-ranked names sized by score, volatility and company size, sector and theme caps, Ledoit-Wolf covariance, a volatility target and a market-regime filter.
 - **Web terminal** (Next.js): Top Picks with plain-language reasons and live news, a sector heatmap with market breadth, a strategy terminal, an Options Lab, and a Model page that compares the strategy with the S&P 500, Nasdaq, Dow, Russell 2000, TSX and MSCI World.
 
 ## Architecture
@@ -125,7 +128,7 @@ flowchart LR
 
 ## How the model works
 
-**Universe and data.** {n_stocks} stocks (S&P 500 and TSX 60), 13 years of daily adjusted prices and current fundamentals from Yahoo Finance, refreshed by each scan.
+**Universe and data.** {n_stocks} stocks (S&P 500 and TSX 60), up to 27 years of daily adjusted prices (back to 1999, so the test covers the dot-com bust and 2008) and current fundamentals from Yahoo Finance, refreshed by each scan.
 
 **Features.** Every month, each feature is ranked across all stocks (rank-normalised to [-0.5, 0.5]) so the model learns relative, not absolute, patterns and is robust to outliers.
 
@@ -135,11 +138,15 @@ flowchart LR
 
 **Target.** Each stock's next-21-trading-day return minus the universe median, rank-normalised. Predicting relative performance removes the market's direction, which no stock-level model can forecast reliably.
 
+**Market state.** The S&P 500's 3-month volatility and drawdown are added unranked, with two interaction terms (momentum x stress, crowding x stress), so the model can learn that crowded winners behave differently in stressed markets.
+
 **Models.** Ridge regression (linear, interpretable) and histogram gradient boosting (non-linear interactions), combined by averaging their cross-sectional ranks.
 
 **Validation.** Expanding-window walk-forward: the first 24 months train the model, which then predicts the next month, retraining every 3 months. A one-month purge gap stops training labels overlapping the test month (Lopez de Prado, 2018). Turnover is charged 10 basis points each way, and holdings use a buffer rule (keep names while they stay in the top 40%) to avoid trading on small rank changes.
 
 **Calibration.** The out-of-sample average excess return and hit rate of each model quintile become each stock's "expected 1-month excess" and "beat the universe" figures, so expectations come from measured history rather than assumptions.
+
+**Trade-plan probabilities.** For every out-of-sample stock-month, the first day the high reached each of 7 targets and the low reached each of 5 stops (in units of the stock's own volatility over 21 sessions) is recorded. The frequency of "target first" by model quintile and market-volatility state gives a lookup table; live plans interpolate it. The tables are rebuilt on the first 70% of dates and checked on the last 30% (calibration reported in the app).
 
 ## Results
 {results_section(r)}
@@ -161,7 +168,7 @@ Python (pandas, NumPy, scikit-learn, yfinance) for data, modelling and backtesti
 python -m venv .venv
 .venv\\Scripts\\Activate.ps1
 pip install scikit-learn yfinance pandas numpy scipy pytest
-python -u backend/vertex_screener.py --root .     # full scan: ~25 minutes, 13 years of prices
+python -u backend/vertex_screener.py --root .     # full scan: ~30-40 minutes, 27 years of prices (--years 13 is faster)
 cd terminal; npm install; npm run dev              # open http://localhost:3000/vertex
 ```
 
@@ -180,7 +187,7 @@ Tests: `python -m pytest tests/test_vertex_screener.py tests/test_vertex_options
 
 ## References
 
-Jegadeesh & Titman (1993); Jegadeesh (1990); Moskowitz & Grinblatt (1999); Blitz, Huij & Martens (2011); George & Hwang (2004); Ang, Hodrick, Xing & Zhang (2006); Frazzini & Pedersen (2014); Bali, Cakici & Whitelaw (2011); Amihud (2002); Novy-Marx (2013); Asness, Frazzini & Pedersen (2019); Gu, Kelly & Xiu (2020), "Empirical Asset Pricing via Machine Learning"; Ledoit & Wolf (2004); Lopez de Prado (2018), *Advances in Financial Machine Learning*.
+Jegadeesh & Titman (1993); Jegadeesh (1990); De Bondt & Thaler (1985); Daniel & Moskowitz (2016), "Momentum Crashes"; Lou & Polk (2022), "Comomentum"; Barroso & Santa-Clara (2015); Moskowitz & Grinblatt (1999); Blitz, Huij & Martens (2011); George & Hwang (2004); Ang, Hodrick, Xing & Zhang (2006); Frazzini & Pedersen (2014); Bali, Cakici & Whitelaw (2011); Amihud (2002); Novy-Marx (2013); Asness, Frazzini & Pedersen (2019); Gu, Kelly & Xiu (2020), "Empirical Asset Pricing via Machine Learning"; Ledoit & Wolf (2004); Lopez de Prado (2018), *Advances in Financial Machine Learning*.
 """
 
 
