@@ -116,7 +116,7 @@ function Tween({ v, fmt, className, flash = true }: { v: number | null | undefin
     const t0 = performance.now(), dur = 700;
     let raf = 0;
     const step = (t: number) => {
-      const k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+      const k = Math.max(0, Math.min(1, (t - t0) / dur)), e = 1 - Math.pow(1 - k, 3);
       setShown(from + (to - from) * e);
       if (k < 1) raf = requestAnimationFrame(step);
     };
@@ -246,7 +246,7 @@ function CandleChart({ candles, stock, showLevels, showSma }: { candles: Candle[
           const top = y(Math.max(c[1], c[4])), bot = y(Math.min(c[1], c[4]));
           const vh = (c[5] / vmax) * volH;
           return (
-            <g key={c[0]} className={up ? "c-up" : "c-dn"}>
+            <g key={`${stock?.symbol}-${c[0]}`} className={up ? "c-up" : "c-dn"} style={{ ["--d" as string]: `${Math.round((i / Math.max(1, candles.length)) * 650)}ms` }}>
               <rect x={x - bw / 2} y={volTop + volH - vh} width={bw} height={vh} className="vol" />
               <line x1={x} x2={x} y1={y(c[2])} y2={y(c[3])} />
               <rect x={x - bw / 2} y={top} width={bw} height={Math.max(1, bot - top)} rx={0.5} />
@@ -608,7 +608,7 @@ function MarketView({ report, onOpen, clock }: { report: Report | null; onOpen: 
                 {t.cells.map((c) => {
                   const area = c.w * c.h, fs = Math.max(8, Math.min(30, Math.sqrt(area) / 4.2));
                   return (
-                    <div key={c.d.symbol} className="vx-hm-c" style={{ left: c.x, top: c.y, width: c.w, height: c.h, background: heat(c.d.lc) }}
+                    <div key={c.d.symbol} className="vx-hm-c vx-hm-in" style={{ left: c.x, top: c.y, width: c.w, height: c.h, background: heat(c.d.lc), animationDelay: `${Math.round(Math.min(700, (c.x + c.y) * 0.45))}ms` }}
                       onClick={() => onOpen(c.d.symbol)}
                       onMouseMove={(e) => { const r = (e.currentTarget.parentElement?.parentElement as HTMLElement).getBoundingClientRect(); setHover({ s: c.d, x: e.clientX - r.left, y: e.clientY - r.top }); }}>
                       {c.w > 26 && c.h > 16 && <b style={{ fontSize: fs }}>{tick(c.d.symbol)}</b>}
@@ -655,6 +655,18 @@ function LineChart({ series, height = 220, fmt, zero, log = false }: {
   const inv = (v: number) => (log ? Math.exp(v) : v);
   const [ref, { w }] = useSize<HTMLDivElement>();
   const [hi, setHi] = useState<number | null>(null);
+  const [prog, setProg] = useState(1);
+  const hasHero = series.some((x) => x.glow);
+  const heroKey = `${log}-${series.map((x) => x.name + x.pts.length).join("|")}`;
+  useEffect(() => {
+    if (!hasHero || reducedMotion()) { setProg(1); return; }
+    setProg(0);
+    const t0 = performance.now(), dur = 1800;
+    let raf = 0;
+    const step = (t: number) => { const k = Math.max(0, Math.min(1, (t - t0) / dur)); setProg(1 - Math.pow(1 - k, 3)); if (k < 1) raf = requestAnimationFrame(step); };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [heroKey, hasHero]);
   const all = series.flatMap((s) => s.pts.map((p) => tf(p[1]))).filter((v) => isFinite(v)).concat(zero != null ? [tf(zero)] : []);
   const n = Math.max(...series.map((s) => s.pts.length), 0);
   if (!n || w < 50) return <div ref={ref} style={{ height }} className="vx-empty sm">No data</div>;
@@ -682,8 +694,12 @@ function LineChart({ series, height = 220, fmt, zero, log = false }: {
               const d = s.pts.map((p, i) => !isFinite(p[1]) ? "" : `${i && isFinite(s.pts[i - 1][1]) ? "L" : "M"}${X(i).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("");
               const base = Y(zero ?? (log ? Math.exp(lo - pad) : lo - pad));
               const last = s.pts.length - 1;
+              const clipW = s.glow ? L + prog * cw + 1 : 0;
+              const tipI = s.glow ? Math.max(0, Math.min(last, prog * last)) : 0, ti = Math.max(0, Math.floor(tipI)), tf_ = tipI - ti;
+              const tipY = s.glow && last > 0 ? Y(s.pts[ti][1] + ((s.pts[Math.min(last, ti + 1)][1] - s.pts[ti][1]) * tf_)) : 0;
               return (
-                <g key={s.name} className={cls(s.dim && "vx-dimline", s.glow && "vx-hero")}>
+                <g key={s.name} className={cls(s.dim && "vx-dimline", s.glow && "vx-hero")} clipPath={s.glow && prog < 1 ? "url(#vx-hero-clip)" : undefined}>
+                  {s.glow && prog < 1 && <defs><clipPath id="vx-hero-clip"><rect x={0} y={0} width={clipW} height={height} /></clipPath></defs>}
                   {s.area && last > 0 && (
                     <>
                       <defs>
@@ -697,8 +713,15 @@ function LineChart({ series, height = 220, fmt, zero, log = false }: {
                   {s.glow && <path d={d} fill="none" stroke={s.color} strokeWidth={14} className="vx-glow2" />}
                   {s.glow && <path d={d} fill="none" stroke={s.color} strokeWidth={7} className="vx-glow" />}
                   <path d={d} fill="none" stroke={s.color} strokeWidth={s.glow ? 3 : s.dash ? 1.2 : 1.3}
-                    strokeDasharray={s.dash ? "4 3" : undefined} className="vx-draw" pathLength={1} />
-                  {s.glow && last >= 0 && (
+                    strokeDasharray={s.dash ? "4 3" : undefined} className={s.glow ? undefined : "vx-draw"} pathLength={s.glow ? undefined : 1} />
+                  {s.glow && prog < 1 && last > 0 && (
+                    <g className="vx-tip">
+                      <circle cx={L + prog * cw} cy={tipY} r={14} fill={s.color} opacity={0.18} />
+                      <circle cx={L + prog * cw} cy={tipY} r={5} fill="#fff" />
+                      <circle cx={L + prog * cw} cy={tipY} r={8} fill="none" stroke={s.color} strokeWidth={2} />
+                    </g>
+                  )}
+                  {s.glow && last >= 0 && prog >= 1 && (
                     <>
                       <circle cx={X(last)} cy={Y(s.pts[last][1])} r={5} fill={s.color} className="vx-glow-dot" />
                       <circle cx={X(last)} cy={Y(s.pts[last][1])} r={5} fill="none" stroke={s.color} className="vx-pulse-ring" />
