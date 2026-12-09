@@ -144,28 +144,6 @@ def _walk_panel(n=80, d=900, seed=5, theme=()):
     return out
 
 
-def test_barrier_probabilities_behave():
-    import vertex_ml as ml
-    p = _walk_panel()
-    close, _ = ml.build_panel(p)
-    hi, lo = ml.high_low(p, close)
-    sig = close.pct_change().rolling(63, min_periods=40).std()
-    dates = close.index[300:-30:5]
-    oos = pd.DataFrame([{"date": d, "symbol": f"S{j}", "p_ens": (j % 10) / 10} for d in dates for j in range(80)])
-    ft, fs, valid = ml.first_touches(oos, close, hi, lo, sig)
-    assert valid.mean() > 0.95
-    q = np.ones(len(oos), int)
-    T = ml.barrier_tables(ft[valid], fs[valid], q[valid], np.ones(valid.sum(), int))
-    tgt, stp = T["target"][0, 1], T["stop"][0, 1]
-    assert (np.diff(tgt, axis=0) <= 1e-9).all()        # further target -> less likely to hit it first
-    assert (np.diff(tgt, axis=1) >= -1e-9).all()       # further stop -> more likely the target comes first
-    assert ((tgt + stp) <= 1 + 1e-9).all()
-    i, j = ml.Z_TARGET.index(0.7), ml.Z_STOP.index(0.7)
-    assert abs(tgt[i, j] - stp[i, j]) < 0.08           # symmetric barriers on a random walk ~ coin flip
-    v = ml.barrier_prob(T, "target", 1, 1, 0.8, 0.6)
-    assert 0 < v < 1
-
-
 def test_theme_clusters_find_a_cross_sector_group():
     import vertex_ml as ml
     theme = {f"S{j}" for j in (3, 17, 29, 41, 56, 70)}
@@ -185,13 +163,45 @@ def test_size_adjustment_prefers_big_company_when_scores_are_close():
     assert vs.size_reliability(None) == 0.8 and vs.size_reliability(5e12) == 1.0
 
 
-def test_trade_plans_are_consistent(tmp_path, monkeypatch):
+# ---------------------------------------------------------------- V23: monthly strategy
+def test_rebalance_calendar_uses_completed_month_ends():
+    import vertex_ml as ml
+    idx = pd.bdate_range("2026-08-03", "2026-11-18")
+    rb = ml.rebalance_calendar(idx, today=pd.Timestamp("2026-11-18"))
+    assert [str(d.date()) for d in rb] == ["2026-08-31", "2026-09-30", "2026-10-30"]   # November is still running
+    rb2 = ml.rebalance_calendar(idx, today=pd.Timestamp("2026-12-02"))
+    assert str(rb2[-1].date()) == "2026-11-18"                                          # month over: last day counts
+
+
+def test_portfolio_rule_buys_top_and_keeps_until_buffer():
+    import vertex_ml as ml
+    rng = np.random.default_rng(1)
+    syms = [f"S{i}" for i in range(100)]
+    frames, score = [], rng.normal(size=100)
+    for m in range(12):
+        score = 0.8 * score + 0.6 * rng.normal(size=100)
+        frames.append((pd.Timestamp("2025-01-31") + pd.offsets.BMonthEnd(m),
+                       pd.DataFrame({"symbol": syms, "p_ens": score, "fwd": rng.normal(0.01, 0.05, 100)})))
+    for n_hold, target, keep in ((None, 20, 40), (10, 10, 20)):
+        path = ml.portfolio_path(frames, n_hold)
+        prev = None
+        for rec in path:
+            assert len(rec["members"]) == target
+            assert all(rec["rank"][s] <= keep for s in rec["members"])          # nothing held below the buffer
+            if prev is not None:
+                assert rec["members"] == (prev - set(rec["sells"])) | set(rec["buys"])
+                assert all(rec["rank"][s] > keep for s in rec["sells"])         # only sold when it fell out
+                assert all(rec["rank"][s] <= target for s in rec["buys"]) or len(prev - set(rec["sells"])) + len(rec["buys"]) == target
+            prev = rec["members"]
+
+
+def test_strategy_snapshot_and_live_record(tmp_path, monkeypatch):
     uni = vs.load_universe(tmp_path).head(60)
     monkeypatch.setattr(vs, "load_universe", lambda root, limit=None: uni)
     syms = uni["symbol"].tolist() + ["SPY"]
     monkeypatch.setattr(vs, "download_prices",
                         lambda s: {x: fake_prices(i, drift=0.0002 + 0.00002 * (i % 20)) for i, x in enumerate(syms)})
-    rng = np.random.default_rng(4)
+    rng = np.random.default_rng(5)
     monkeypatch.setattr(vs, "fetch_fundamentals", lambda s, p, w: {x: {
         "trailing_pe": rng.uniform(8, 40), "forward_pe": rng.uniform(8, 30), "peg": rng.uniform(0.6, 3),
         "revenue_growth": rng.normal(0.07, 0.08), "profit_margin": rng.uniform(0.03, 0.35),
@@ -199,16 +209,15 @@ def test_trade_plans_are_consistent(tmp_path, monkeypatch):
         "market_cap": float(rng.uniform(5e9, 2e12)), "currency": "USD"} for x in s})
     assert vs.run(tmp_path, None, 2) == 0
     rep = json.loads((tmp_path / "data" / "vertex" / "screener.json").read_text())
-    plans = rep["plans"]
-    assert 1 <= len(plans["picks"]) <= vs.PLAN_PICKS
-    themes = [p["theme"] for p in plans["picks"] if p["theme"]]
-    assert len(themes) == len(set(themes))
-    for p in plans["picks"]:
-        assert p["stop"] < p["buy_lo"] <= p["buy_hi"] < p["t1"] < p["t2"]
-        assert p["signal"] in ("STRONG BUY", "BUY")
-        for k in ("p_t1", "p_t2", "p_stop"):
-            assert p[k] is None or 0 <= p[k] <= 1
-        if p["p_t1"] is not None:
-            assert p["p_t2"] <= p["p_t1"] + 1e-9
-        assert 0 < p["position_pct"] <= vs.MAX_POSITION + 1e-9
-    assert "NaN" not in (tmp_path / "data" / "vertex" / "screener.json").read_text()
+    st = rep["strategy"]
+    full, foc = st["modes"]["full"], st["modes"]["focused"]
+    assert full["names"] == round(full["universe"] * 0.2) and foc["names"] == min(25, foc["universe"])
+    assert all(h["rank"] <= full["keep_top"] for h in full["holdings"])
+    assert st["next_rebalance"] > st["last_rebalance"]
+    assert st["live"]["started"] == st["last_rebalance"] and st["live"]["completed"] == 0
+    # a second scan must not record the same month twice
+    assert vs.run(tmp_path, None, 2) == 0
+    live = json.loads((tmp_path / "track_record" / "strategy_live.json").read_text())
+    assert len(live["entries"]) == 1
+    curve = rep["ml"]["validation"]["curve"]
+    assert len(curve[0]) == 5 and rep["ml"]["validation"]["focused"]["months"] > 10
