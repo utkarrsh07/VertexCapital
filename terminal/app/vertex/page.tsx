@@ -1281,7 +1281,8 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
   const uniCurve = v.curve.map((c) => c[2]);
   const rows = m.holdings.map((h) => {
     const lp = livePx(h.symbol);
-    return { h, s: bySym.get(h.symbol), lp, mtd: lp && h.rebalance_price ? lp / h.rebalance_price - 1 : null, today: rankToday.get(h.symbol) ?? null };
+    return { h, s: bySym.get(h.symbol), lp, mtd: lp && h.rebalance_price ? lp / h.rebalance_price - 1 : null,
+      sb: lp && h.entry_price ? lp / h.entry_price - 1 : null, today: rankToday.get(h.symbol) ?? null };
   });
   const mtdVals = rows.map((r) => r.mtd).filter((x): x is number => x != null);
   const mtd = mtdVals.length ? mtdVals.reduce((a, b) => a + b, 0) / mtdVals.length : null;
@@ -1371,14 +1372,17 @@ function StrategyView({ report, px, chg, spyLive, onOpen }: {
           </div>
           <div className="vx-st-tw">
             <table className="vx-mtab vx-st-tab">
-              <thead><tr><th>Stock</th><th>Sector</th><th>Rank today vs the rule</th><th>Held</th><th className="r">This month</th></tr></thead>
+              <thead><tr><th>Stock</th><th>Sector</th><th>Rank today vs the rule</th><th>Held</th><th className="r">Since bought</th><th className="r">This month</th></tr></thead>
               <tbody>
-                {rows.map(({ h, s, mtd: r, today }) => (
+                {rows.map(({ h, s, mtd: r, sb, today }) => (
                   <tr key={h.symbol} onClick={() => setOpen(h.symbol)} className={cls(open === h.symbol && "on", today != null && today > m.keep_top && "risk")}>
                     <td><span className="vx-li-s">{s && <Badge s={s} size={18} />}<b>{tick(h.symbol)}</b><small className="vx-muted">{s?.name}</small></span></td>
                     <td className="vx-muted">{s ? short(s.sector) : "—"}</td>
                     <td><span className="vx-rt-cell"><RankTrack rank={today} n={m.universe} enter={m.enter_top} keep={m.keep_top} /><small>{today ?? "—"}</small></span></td>
                     <td className="vx-muted">{h.months <= 1 ? "New" : `${h.months} mo`}</td>
+                    <td className={cls("r", sb == null || Math.abs(sb) < 5e-4 ? "vx-muted" : sb > 0 ? "up" : "dn")} title={h.entry_price ? `Bought at ${fx(h.entry_price)} on ${dayFmt(h.since)}` : undefined}>
+                      {sb == null ? "—" : <Tween v={sb * 100} fmt={(x) => Math.abs(x) < 0.05 ? "0.0%" : `${x > 0 ? "+" : ""}${x.toFixed(1)}%`} />}
+                    </td>
                     <td className={cls("r", r == null || Math.abs(r) < 5e-4 ? "vx-muted" : r > 0 ? "up" : "dn")}>{r == null ? "—" : <Tween v={r * 100} fmt={(x) => Math.abs(x) < 0.05 ? "0.0%" : `${x > 0 ? "+" : ""}${x.toFixed(1)}%`} />}</td>
                   </tr>
                 ))}
