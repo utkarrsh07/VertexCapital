@@ -1827,6 +1827,7 @@ export default function VertexPage() {
 
   const stocks = useMemo(() => (report?.stocks || []).filter((s) => universe === "All" || s.index === universe), [report, universe]);
   const scored = useMemo(() => stocks.filter((s) => s.score != null), [stocks]);
+  const tapeSyms = useMemo(() => [...scored].sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).filter((x) => isBuy(x.signal)).slice(0, 12).map((x) => x.symbol), [scored]);
   const stock = useMemo(() => report?.stocks.find((s) => s.symbol === sel) || null, [report, sel]);
   const q = useCallback((sym: string) => (liveOn ? feed?.quotes[sym] : undefined), [feed, liveOn]);
   const px = useCallback((s: { symbol: string; price: number }) => q(s.symbol)?.price ?? s.price, [q]);
@@ -1902,12 +1903,13 @@ export default function VertexPage() {
     const set = new Set<string>();
     if (sel) set.add(sel);
     TAPE.forEach((t) => set.add(t));
+    tapeSyms.forEach((t) => set.add(t));
     (port?.holdings || []).forEach((h) => set.add(h.symbol));
     topRanked.forEach((s) => set.add(s.symbol));
     (bottomTab === "levels" ? table : []).slice(0, 25).forEach((s) => set.add(s.symbol));
     ranked.slice(0, 12).forEach((s) => set.add(s.symbol));
     return [...set].slice(0, 60);
-  }, [sel, port, topRanked, table, ranked, bottomTab]);
+  }, [sel, port, topRanked, table, ranked, bottomTab, tapeSyms]);
   const watchRef = useRef(watch); watchRef.current = watch;
   const selRef = useRef(sel); selRef.current = sel;
 
@@ -1975,6 +1977,31 @@ export default function VertexPage() {
         </div>
       </header>
 
+      {report && view !== "terminal" && (
+        <div className="vx-ttape" aria-label="Live prices">
+          <span className={cls("vx-ttape-k", isOpen && "on")}>{isOpen ? "Live" : "Last"}</span>
+          <div className="vx-tape">
+            <div className="vx-tape-in">
+              {[0, 1].map((dup) => (
+                <span key={dup} className="vx-tape-set" aria-hidden={dup === 1}>
+                  {[...TAPE, ...tapeSyms].map((t) => {
+                    const qq = q(t);
+                    const st = report.stocks.find((x) => x.symbol === t);
+                    const price = qq?.price ?? st?.price, c = qq?.change ?? st?.change_1d ?? null;
+                    return (
+                      <span key={t} className="vx-tape-i">
+                        <b>{TAPE_NAME[t] || tick(t)}</b>
+                        <Tween v={price} fmt={(x) => fx(x)} />
+                        <span className={(c || 0) >= 0 ? "up" : "dn"}>{c == null ? "" : `${c >= 0 ? "▲" : "▼"} ${pct(Math.abs(c), 2, false)}`}</span>
+                      </span>
+                    );
+                  })}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
       {report && !scanning && (() => {
         const age = Math.floor((Date.now() - new Date(report.price_date + "T21:00:00").getTime()) / 86400000);
         return age >= 4 ? (
