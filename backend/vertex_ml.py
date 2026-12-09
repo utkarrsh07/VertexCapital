@@ -514,7 +514,8 @@ def regime(spy: pd.Series, umd: pd.Series | None = None) -> dict:
 
 
 def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, bench: str = "SPY",
-           bench_closes: dict[str, pd.Series] | None = None) -> dict | None:
+           bench_closes: dict[str, pd.Series] | None = None, mcaps: dict[str, float] | None = None,
+           sec_tables: dict | None = None) -> dict | None:
     """Returns {'scores': DataFrame(symbol -> ml_pct, exp_excess, hit_prob, drivers), 'report': {...}}"""
     close, volume = build_panel(prices, bench)
     if len(close) < 252 + HORIZON * (MIN_TRAIN_DATES + 4):
@@ -621,6 +622,23 @@ def run_ml(prices: dict[str, pd.DataFrame], sectors: dict[str, str], log=print, 
     })
     snap["theme"] = snap.index.map(lambda s_: clusters.get(s_))
     strategy = live_strategy(oos, rb_rows, last_rb, latest, close, log)
+    # every strategy version (backtest + live holdings), from the same model predictions
+    try:
+        import vertex_sec
+        import vertex_variants
+        last_px = close.ffill().iloc[-1]
+        shares = pd.Series({s_: (mcaps or {}).get(s_, np.nan) for s_ in close.columns}, dtype=float) / last_px
+        out_v = vertex_variants.run_all(
+            oos, rb_rows, test, last_rb, latest, close=close, shares=shares, beta=beta, crowd=feats["crowd"],
+            mom=feats["mom_12_1"], bench_fwd=bench_fwd, sec_tables=sec_tables, sec_mod=vertex_sec,
+            theme_fn=lambda c, b: theme_clusters(c, b, bench), log=log)
+        if out_v:
+            strategy["modes"] = out_v["live"] or strategy["modes"]
+            strategy["versions"] = out_v["variants"]
+            strategy["common"] = out_v["common"]
+    except Exception as exc:
+        import traceback
+        log(f"strategy versions skipped: {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
     return {
         "scores": test.set_index("symbol")[["ml_pct", "exp_excess", "hit_prob", "quintile", "drivers"]],
         "beta": beta.iloc[-1], "vol": ann_vol, "snapshot": snap, "theme_corr": cl_corr,
