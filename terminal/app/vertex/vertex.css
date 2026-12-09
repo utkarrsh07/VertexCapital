@@ -1039,3 +1039,16 @@
   .vx-st-tab th:nth-child(2), .vx-st-tab td:nth-child(2), .vx-st-tab th:nth-child(4), .vx-st-tab td:nth-child(4) { display: none; }
   .vx-rt { width: 90px; }
 }
+.vx-st-sum { display: flex; gap: 14px; font-size: 12px; color: var(--mut); }
+.vx-st-sum b { font-weight: 700; font-variant-numeric: tabular-nums; }
+.vx-st-recent { margin-top: 12px; padding: 14px 18px 8px; }
+.vx-st-rh { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.vx-st-rh h3 { margin: 0; font-size: 14px; }
+.vx-st-rtab td, .vx-st-rtab th { font-family: inherit; font-size: 12.5px; padding: 8px 10px; }
+.vx-st-rtab .r { text-align: right; font-variant-numeric: tabular-nums; }
+.vx-st-rtab tr.hero td:first-child { color: var(--gold, #f5b54a); font-weight: 650; }
+.vx-st-rtab tr.hero td.r { font-weight: 700; }
+.vx-st-rtab .vx-st-diff td { border-top: 1px solid var(--line2); color: var(--mut); font-size: 12px; }
+.vx-st-rtab .vx-st-diff td.up { color: var(--up); font-weight: 650; }
+.vx-st-rtab .vx-st-diff td.dn { color: var(--dn); font-weight: 650; }
+@media (max-width: 700px) { .vx-st-rtab th:nth-child(3), .vx-st-rtab td:nth-child(3), .vx-st-rtab th:nth-child(4), .vx-st-rtab td:nth-child(4) { display: none; } }
