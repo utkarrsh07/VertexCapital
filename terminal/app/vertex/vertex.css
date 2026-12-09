@@ -1005,3 +1005,70 @@
   .vx-lad-lab span, .vx-lad-lab span.mid { position: static; transform: none; align-items: flex-start; white-space: normal; }
   .vx-bt-themes li { grid-template-columns: 1fr auto; }
 }
+
+/* ---------------- V22.1: motion */
+/* odometer */
+.vx-odo { display: inline-flex; align-items: baseline; font-variant-numeric: tabular-nums; transition: color 0.4s; }
+.vx-odo-d { display: inline-block; height: 1.18em; line-height: 1.18em; overflow: hidden; vertical-align: bottom; }
+.vx-odo-d > span { display: flex; flex-direction: column; transition: transform 0.9s cubic-bezier(0.2, 0.9, 0.2, 1); will-change: transform; }
+.vx-odo-d i { font-style: normal; height: 1.18em; line-height: 1.18em; }
+.vx-odo.fu { color: var(--up); } .vx-odo.fd { color: var(--dn); }
+
+/* 3D market map */
+.vx-mapcard { padding: 14px 16px 10px; margin-bottom: 12px; overflow: hidden; position: relative;
+  background: radial-gradient(ellipse 60% 70% at 50% 55%, rgba(79, 140, 255, 0.07), transparent 70%), var(--card); }
+.th-carbon .vx-mapcard { background: radial-gradient(ellipse 60% 70% at 50% 55%, rgba(232, 163, 61, 0.06), transparent 70%), var(--card); }
+.vx-map-h { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; }
+.vx-map-h h3 { margin: 0 0 3px; font-size: 15px; }
+.vx-map-h p { margin: 0; max-width: 720px; line-height: 1.45; }
+.vx-map-leg { display: flex; gap: 12px; flex-wrap: wrap; justify-content: flex-end; color: var(--mut); font-size: 12px; }
+.vx-map-leg span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.vx-map-leg i { width: 8px; height: 8px; border-radius: 50%; }
+.vx-map3d { position: relative; height: 460px; margin-top: 4px; cursor: grab; touch-action: none; user-select: none; }
+.vx-map3d:active { cursor: grabbing; }
+.vx-map3d canvas { display: block; }
+.vx-map-tip { position: absolute; z-index: 3; width: 220px; padding: 9px 11px; border-radius: 6px; pointer-events: none;
+  background: rgba(8, 13, 34, 0.94); border: 1px solid var(--line2); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4); font-size: 12px; line-height: 1.45; }
+.th-carbon .vx-map-tip { background: rgba(10, 10, 9, 0.95); }
+.vx-map-tip b { font-size: 14px; }
+.vx-map-tg { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px; margin: 6px 0 4px; color: var(--mut); }
+.vx-map-tg b { font-size: 12px; color: var(--txt); font-variant-numeric: tabular-nums; }
+.vx-map-foot { text-align: center; padding-top: 2px; }
+
+/* global ticker tape */
+.vx-ttape { display: flex; align-items: center; gap: 12px; height: 30px; padding: 0 18px; border-bottom: 1px solid var(--line);
+  background: rgba(5, 9, 26, 0.65); font-size: 12px; position: relative; z-index: 1; }
+.th-carbon .vx-ttape { background: #050505; }
+.vx-ttape-k { flex: none; font-size: 11px; font-weight: 700; color: var(--mut); display: inline-flex; align-items: center; gap: 6px; }
+.vx-ttape-k::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--mut); }
+.vx-ttape-k.on { color: var(--up); }
+.vx-ttape-k.on::before { background: var(--up); box-shadow: 0 0 8px var(--up); animation: vxpulse 1.6s ease-in-out infinite; }
+.vx-ttape .vx-tape-in { animation-duration: 75s; }
+.vx-ttape .vx-tape-i b { font-weight: 650; }
+.vx-ttape .vx-tape-i .up, .vx-ttape .vx-tape-i .dn { font-variant-numeric: tabular-nums; }
+
+/* candles build left to right */
+.c-up rect:not(.vol), .c-dn rect:not(.vol), .c-up .vol, .c-dn .vol { animation-delay: var(--d, 0ms); }
+.c-up line, .c-dn line { animation: vxfade 0.5s ease-out both; animation-delay: var(--d, 0ms); }
+
+/* heatmap sweeps in, then colours change smoothly */
+.vx-hm-in { animation: vxtile 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both; transition: background-color 0.8s ease, filter 0.15s; }
+@keyframes vxtile { from { opacity: 0; transform: scale(0.86); } to { opacity: 1; transform: none; } }
+
+/* hero line tip */
+.vx-tip circle:first-child { filter: blur(3px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .vx-root *, .vx-root *::before, .vx-root *::after {
+    animation-duration: 0.001ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important; transition-delay: 0ms !important;
+  }
+  .vx-tape-in { animation: none !important; }
+}
+@media (max-width: 700px) {
+  .vx-map-h { flex-direction: column; }
+  .vx-map3d { height: 340px; }
+}
+.vx-odo { align-items: flex-start; line-height: 1.18em; }
+.vx-odo-c { display: inline-block; height: 1.18em; line-height: 1.18em; }
+.vx-odo-d { vertical-align: top; }
